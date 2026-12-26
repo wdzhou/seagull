@@ -10,7 +10,7 @@ from PIL import Image, ImageCms
 
 from .edits import Edits
 from .looks import encode
-from .raw import RAW_EXTENSIONS, Photo
+from .raw import RAW_EXTENSIONS, Photo, is_stack
 
 _REC2020_TO_SRGB = np.array(
     [
@@ -36,14 +36,19 @@ def to_uint(image, dtype) -> np.ndarray:
     return (image * np.iinfo(dtype).max + 0.5).astype(dtype)
 
 
-def develop(pixels, edits: Edits, dtype) -> np.ndarray:
-    """Apply the edits and return finished sRGB integers."""
-    return edits.render(pixels, lambda image: to_uint(to_srgb(image), dtype))
+def develop(pixels, edits: Edits, dtype, scale=1.0, marked=False) -> np.ndarray:
+    """Apply the edits and return finished sRGB integers.
 
+    `scale` is the size of `pixels` relative to the original photo. `marked` colours
+    highlight and shadow areas, for the screen, and needs 8 bits.
+    """
+    def integers(image):
+        out = to_uint(image, dtype)
+        return mark_tones(out) if marked else out
 
-def develop_marked(pixels, edits: Edits) -> np.ndarray:
-    """An 8-bit rendering for the screen with highlight and shadow areas coloured."""
-    return edits.render(pixels, lambda image: mark_tones(to_uint(to_srgb(image), np.uint8)))
+    if edits.resize.long_edge == 0 and edits.sharpen.amount == 0:
+        return edits.render(pixels, lambda image: integers(to_srgb(image)))
+    return integers(edits.finish(edits.render(pixels, to_srgb), scale))
 
 
 def mark_tones(rgb) -> np.ndarray:
@@ -62,10 +67,11 @@ def mark_tones(rgb) -> np.ndarray:
 
 
 def export(photo: Photo, edits: Edits, destination, quality: int = 92) -> Path:
-    """Render at full size. The extension picks 8-bit JPEG or 16-bit TIFF."""
+    """Render at the size chosen in the edits. The extension picks 8-bit JPEG or 16-bit TIFF."""
     destination = Path(destination)
     suffix = destination.suffix.lower()
-    if suffix in RAW_EXTENSIONS or suffix not in FORMATS:
+    protected = suffix in RAW_EXTENSIONS or is_stack(destination)
+    if protected or suffix not in FORMATS:
         raise ValueError(f"Cannot export to {destination.name}: use .jpg or .tif")
     dtype = np.uint8 if FORMATS[suffix] == "JPEG" else np.uint16
     pixels = develop(photo.pixels, edits, dtype)

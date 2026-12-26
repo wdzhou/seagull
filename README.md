@@ -31,18 +31,34 @@ First-time setup (Python 3.11 or later):
 - "Show highlights and shadows" (J) tints bright areas red and dark areas blue in the
   edited photo. Solid colour means clipped. It never appears in exports.
 - Look applies a film look such as Fuji Velvia 50, with adjustable strength.
+- Export size sets the length of the longer side; 0 is full size. The photo is then shown as
+  it will be exported, and 100% is one exported pixel.
+- Sharpening works on the finished photo at its export size. "Edges only" keeps it away from
+  smooth areas such as sky, where it would bring out noise.
+- "Match a reference picture" measures how crisp the edges in any picture are and sets the
+  sharpening, and if needed the export size, to look alike. It runs on this Mac only.
+- File > Stack Burst (⌘B) combines the raw photos of one burst into a cleaner photo, saved
+  beside them as `<first>-<last>.seagull.tif` and opened like any other. Noise falls with the
+  square root of the number of frames. Moving things come from one frame only, so they show no
+  ghosts but stay noisier. All frames need the same shutter speed, aperture and ISO; a burst
+  shot at negative exposure compensation opens at normal brightness.
 - The original is never changed. Edits save automatically to `<photo>.seagull.json` beside it.
 
 Export many photos with their saved edits:
 
     .venv/bin/seagull-batch ~/Pictures/trip/*.NEF -o ~/Desktop/out -f tif
 
+Stack a burst:
+
+    .venv/bin/seagull-stack DSC_4802.NEF DSC_4803.NEF DSC_4804.NEF
+
 ## Design
 
 `seagull/core` is the image engine and never imports Qt; `seagull/ui` is the window. The
 window and the batch command run the same pipeline:
 
-    raw decode -> exposure -> rotate -> GND -> highlights/shadows -> tone -> look -> sRGB -> file
+    raw decode -> exposure -> rotate -> GND -> highlights/shadows -> tone -> look -> sRGB
+    -> export size -> sharpening -> file
 
 Pixels are float32 linear Rec.2020 until the tone step. To add a feature, write a step in
 `core/steps.py` and add it to `Edits` and `PIPELINE` in `core/edits.py`; saving, export and
@@ -50,6 +66,9 @@ batch then pick it up, and the window needs a control for it.
 
 darktable is the reference for how features should behave. Decoding uses LibRaw with all
 per-image automatic adjustments off, so one edit gives the same result across a shoot.
+
+Bursts are combined in `core/stack.py`, before any edit. References are measured in
+`core/reference.py`. Both files start with a description of the method.
 
 Looks are Lightroom `.xmp` presets in `seagull/looks`; drop another one in to add it to the
 menu. Only the curves and colour settings are used, and the colour settings are approximated:
@@ -65,4 +84,4 @@ MIT, see `LICENSE`. Work by others that is included here is listed in `THIRD_PAR
 
 ## Planned
 
-Sharpening matched to a reference image, and dodge and burn brushes.
+Dodge and burn brushes.

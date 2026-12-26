@@ -9,20 +9,23 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSettings, Qt, Q
 from PySide6.QtGui import QAction, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from ..core.edits import Edits
-from ..core.output import develop, develop_marked, export
-from ..core.raw import RAW_EXTENSIONS, Photo, load_raw
+from ..core.output import develop, export
+from ..core.raw import RAW_EXTENSIONS, STACK_SUFFIX, Photo, bare_name
+from ..core.reference import load_picture, suggest
 from ..core.looks import available_looks
 from ..core.sidecar import SidecarError, load_edits, save_edits
-from ..core.steps import Exposure, Gnd, HighlightsShadows, Look, Rotate
+from ..core.stack import create_stack, load_photo
+from ..core.steps import Exposure, Gnd, HighlightsShadows, Look, Rotate, Sharpen
 from .widgets import PhotoView, SliderRow
 
 PREVIEW_LONG_EDGE = 2400
 SAVE_DELAY_MS = 500
 DETAIL_DELAY_MS = 150
+OPENABLE = (*RAW_EXTENSIONS, STACK_SUFFIX)
 
 
 class _Signals(QObject):
@@ -56,13 +59,15 @@ def shrink(pixels, long_edge):
     return cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
 
 
-def render_preview(pixels, edits, marked=False) -> QImage:
-    rgb = develop_marked(pixels, edits) if marked else develop(pixels, edits, np.uint8)
+def render_preview(pixels, edits, scale=1.0, marked=False) -> QImage:
+    rgb = develop(pixels, edits, np.uint8, scale, marked)
     height, width = rgb.shape[:2]
     return QImage(rgb.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
 
 
 class MainWindow(QMainWindow):
+    _stack_progress = Signal(int, str)  # load id and what is happening
+
     def __init__(self):
         super().__init__()
         self.photo: Photo | None = None
@@ -77,6 +82,7 @@ class MainWindow(QMainWindow):
         self._detail_image = None  # full size; None until rendered for these edits
         self._detail_rendering = False
         self._exporting = False
+        self._matching = False
         self._jobs = set()
         self._pool = QThreadPool(self)
         self._save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS)
@@ -117,6 +123,21 @@ class MainWindow(QMainWindow):
         self.marks_toggle = QCheckBox("Show highlights and shadows")
         self.marks_note = QLabel("Red: highlights. Blue: shadows.\nSolid color: no detail left.")
         self.strength = SliderRow("Look strength", 0, 100, 1, " %", default=100)
+        self.export_size = QSpinBox()
+        self.export_size.setRange(0, 100_000)
+        self.export_size.setSingleStep(100)
+        self.export_size.setSpecialValueText("Full size")
+        self.export_size.setSuffix(" px")
+        self.export_size.setKeyboardTracking(False)
+        self.export_size.setToolTip("Length of the longer side. 0 is full size.")
+        self.sharpen_amount = SliderRow("Sharpening", 0, Sharpen.MAX_AMOUNT, 1, " %")
+        self.sharpen_radius = SliderRow(
+            "Sharpening radius", *Sharpen.RADIUS_RANGE, 0.1, " px", default=Sharpen.radius)
+        self.sharpen_masking = SliderRow(
+            "Edges only", 0, 100, 1, " %", default=Sharpen.masking)
+        self.match_button = QPushButton("Match a reference picture…")
+        self.match_note = QLabel()
+        self.match_note.setWordWrap(True)
         self.focus_toggle = QCheckBox("Show focus point")
         self.focus_note = QLabel("Not recorded for this photo")
         self.out_button = QPushButton("−")
@@ -144,6 +165,12 @@ class MainWindow(QMainWindow):
         self.gnd_angle.changed.connect(lambda v: self._change("gnd", angle=v))
         self.view.filter_moved.connect(lambda x, y: self._change("gnd", x=x, y=y))
         self.view.filter_turned.connect(lambda v: self._change("gnd", angle=round(v * 2) / 2))
+        self.export_size.valueChanged.connect(lambda v: self._change("resize", long_edge=v))
+        self.sharpen_amount.changed.connect(lambda v: self._change("sharpen", amount=v))
+        self.sharpen_radius.changed.connect(lambda v: self._change("sharpen", radius=v))
+        self.sharpen_masking.changed.connect(lambda v: self._change("sharpen", masking=v))
+        self.match_button.clicked.connect(self.choose_reference)
+        self._stack_progress.connect(self._show_stack_progress)
         self.gnd_guides.toggled.connect(lambda _: self._refresh_filter())
         self.marks_toggle.toggled.connect(self._marks_changed)
         self.focus_toggle.toggled.connect(lambda _: self._refresh_focus())
@@ -164,6 +191,10 @@ class MainWindow(QMainWindow):
         look_row = QHBoxLayout()
         look_row.addWidget(QLabel("Look"))
         look_row.addWidget(self.look, 1)
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("Export size, longer side"))
+        size_row.addStretch()
+        size_row.addWidget(self.export_size)
         zoom_row = QHBoxLayout()
         for button in (self.out_button, self.in_button, self.fit_button, self.actual_button):
             button.setMinimumWidth(0)
@@ -198,6 +229,12 @@ class MainWindow(QMainWindow):
         column.addWidget(self.gnd_guides)
         column.addWidget(self.straighten)
         column.addLayout(turns)
+        column.addLayout(size_row)
+        column.addWidget(self.sharpen_amount)
+        column.addWidget(self.sharpen_radius)
+        column.addWidget(self.sharpen_masking)
+        column.addWidget(self.match_button)
+        column.addWidget(self.match_note)
         column.addWidget(self.reset_button)
         column.addStretch()
 
@@ -234,6 +271,7 @@ class MainWindow(QMainWindow):
 
         file_menu = self.menuBar().addMenu("File")
         action(file_menu, "Open…", "Ctrl+O", self.choose_photo)  # Ctrl is ⌘ on macOS
+        self.stack_action = action(file_menu, "Stack Burst…", "Ctrl+B", self.choose_burst)
         self.export_action = action(file_menu, "Export…", "Ctrl+E", self.choose_export)
         photo_menu = self.menuBar().addMenu("Photo")
         view_menu = self.menuBar().addMenu("View")
@@ -265,6 +303,17 @@ class MainWindow(QMainWindow):
         self.gnd_angle.set_value(gnd.angle)
         for control in (self.gnd_softness, self.gnd_angle, self.gnd_guides):
             control.setEnabled(gnd.stops > 0)
+        self.export_size.blockSignals(True)
+        self.export_size.setValue(self.edits.resize.long_edge)
+        self.export_size.blockSignals(False)
+        sharpen = self.edits.sharpen
+        self.sharpen_amount.set_value(sharpen.amount)
+        self.sharpen_radius.set_value(sharpen.radius)
+        self.sharpen_masking.set_value(sharpen.masking)
+        for control in (self.sharpen_radius, self.sharpen_masking):
+            control.setEnabled(sharpen.amount > 0)
+        self.match_button.setEnabled(not self._matching)
+        self.match_note.setVisible(bool(self.match_note.text()))
         self._refresh_filter()
         self.marks_note.setVisible(self.marks_toggle.isChecked())
         self.tone.setCurrentIndex(self.tone.findData(self.edits.tone.curve))
@@ -322,9 +371,14 @@ class MainWindow(QMainWindow):
 
     def _needs_detail(self):
         """Whether the zoom shows more than the reduced preview holds."""
-        if self.photo is None or self._loading:
+        if self.photo is None or self._loading or self._preview_image is None:
             return False
-        return self.view.zoom > max(self._preview.shape) / max(self.photo.pixels.shape) * 1.05
+        height, width = self.photo.pixels.shape[:2]
+        full = max(self.edits.output_size(width, height))
+        shown = max(self._preview_image.width(), self._preview_image.height())
+        # Sharpening is judged at 100%, so there it is worked out from the full photo.
+        exact = self.edits.sharpen.amount > 0 and self.view.zoom > 0.95
+        return exact or self.view.zoom > shown / full * 1.05
 
     def _show_best(self):
         """Show the full-size render when zoomed in, asking for it if there is none."""
@@ -353,9 +407,9 @@ class MainWindow(QMainWindow):
     # --- opening ----------------------------------------------------------
 
     def choose_photo(self):
-        patterns = " ".join(f"*{e} *{e.upper()}" for e in RAW_EXTENSIONS)
+        patterns = " ".join(f"*{e} *{e.upper()}" for e in OPENABLE)
         folder = QSettings().value("open_folder", str(Path.home() / "Pictures"))
-        path, _ = QFileDialog.getOpenFileName(self, "Open Photo", folder, f"Raw photos ({patterns})")
+        path, _ = QFileDialog.getOpenFileName(self, "Open Photo", folder, f"Photos ({patterns})")
         if path:
             self.open_photo(path)
 
@@ -366,11 +420,12 @@ class MainWindow(QMainWindow):
         load_id = self._load_id
         self._loading = True
         self._preview_image = self._detail_image = None
+        self.match_note.clear()
         self._refresh_controls()
         self.view.set_message(f"Opening {path.name}…")
 
         def work():
-            photo = load_raw(path)
+            photo = load_photo(path)
             try:
                 edits, problem = load_edits(path), None
             except SidecarError as exc:
@@ -386,7 +441,9 @@ class MainWindow(QMainWindow):
             QSettings().setValue("open_folder", str(path.parent))
             self.setWindowTitle(f"{path.name} — Seagull")
             height, width = self.photo.pixels.shape[:2]
-            self.info.setText(f"{path.name}\n{self.photo.metadata.summary}\n{width} × {height}")
+            frames = f"  ·  {self.photo.frames} frames stacked" if self.photo.frames > 1 else ""
+            self.info.setText(
+                f"{path.name}\n{self.photo.metadata.summary}\n{width} × {height}{frames}")
             self._refresh_controls()
             self.view.fit()
             self._render()
@@ -410,6 +467,115 @@ class MainWindow(QMainWindow):
 
         self._run(work, done, failed)
 
+    # --- stacking a burst -------------------------------------------------
+
+    def choose_burst(self):
+        patterns = " ".join(f"*{e} *{e.upper()}" for e in RAW_EXTENSIONS)
+        folder = QSettings().value("open_folder", str(Path.home() / "Pictures"))
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Choose All Frames of One Burst", folder, f"Raw photos ({patterns})")
+        if paths:
+            self.stack_burst(paths)
+
+    def stack_burst(self, paths):
+        """Combine the photos into a new file beside them, and open it."""
+        self._flush_save()
+        self._load_id += 1
+        load_id = self._load_id
+        self._loading = True
+        self.stack_action.setEnabled(False)
+        self._refresh_controls()
+        self.view.set_message("Stacking…")
+
+        def done(result):
+            self.stack_action.setEnabled(True)
+            left_out = ", ".join(result.left_out)
+            if load_id == self._load_id:
+                self.open_photo(result.path)
+            text = f"Stacked {result.used} frames as {result.path.name}"
+            self.statusBar().showMessage(text, 15000)
+            if left_out:
+                QMessageBox.information(
+                    self, "Some frames were left out",
+                    f"{text}.\n\nThese could not be aligned: {left_out}")
+
+        def failed(message):
+            self.stack_action.setEnabled(True)
+            if load_id == self._load_id:
+                self._loading = False
+                self._refresh_controls()
+                if self.photo is not None:
+                    self._render()  # back to the photo that was open
+                else:
+                    self.view.set_message("Open a raw photo (⌘O), or drop one here")
+            QMessageBox.warning(self, "Cannot stack these photos", message)
+
+        self._run(
+            lambda: create_stack(paths, lambda text: self._stack_progress.emit(load_id, text)),
+            done, failed,
+        )
+
+    def _show_stack_progress(self, load_id, text):
+        if load_id == self._load_id and self._loading:
+            self.view.set_message(text)
+
+    # --- sharpening like a reference ---------------------------------------
+
+    def choose_reference(self):
+        folder = QSettings().value("reference_folder", str(Path.home() / "Pictures"))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a Picture Whose Sharpness You Like", folder,
+            "Pictures (*.jpg *.jpeg *.png *.tif *.tiff *.webp *.JPG *.JPEG *.PNG *.TIF *.TIFF)")
+        if path:
+            QSettings().setValue("reference_folder", str(Path(path).parent))
+            self.match_reference(path)
+
+    def match_reference(self, path):
+        """Set export size and sharpening so the photo looks as sharp as the picture."""
+        path = Path(path)
+        load_id, pixels, edits = self._load_id, self.photo.pixels, self.edits
+        self._matching = True
+        self.match_note.setText(f"Studying {path.name}…")
+        self._refresh_controls()
+
+        def work():
+            reference = load_picture(path)
+            height, width = pixels.shape[:2]
+            size, edge = max(edits.output_size(width, height)), max(reference.shape)
+            # Sharpness is only comparable at a similar size, so a full-size export
+            # takes over the size of a smaller reference.
+            shrinking = edits.resize.long_edge == 0 and edge < size
+            resize = replace(edits.resize, long_edge=edge) if shrinking else edits.resize
+            plain = replace(edits, resize=resize, sharpen=Sharpen())
+            return resize, suggest(develop(pixels, plain, np.uint8), reference)
+
+        def done(result):
+            self._matching = False
+            if load_id != self._load_id:
+                self._refresh_controls()
+                return
+            resize, suggestion = result
+            if suggestion.already_sharper:
+                note = f"This photo is already as crisp as {path.name}, so no sharpening was added."
+            elif suggestion.limited:
+                note = (f"{path.name} is crisper than sharpening can make this photo. "
+                        "This is the strongest setting I suggest.")
+            else:
+                note = f"Matched to {path.name}."
+            if resize != edits.resize:
+                note += f" Export size set to {resize.long_edge} px, like the reference."
+            self.match_note.setText(note)
+            self._set_edits(replace(self.edits, resize=resize, sharpen=suggestion.sharpen))
+            self._refresh_controls()
+
+        def failed(message):
+            self._matching = False
+            if load_id == self._load_id:
+                self.match_note.setText(message)
+            self._refresh_controls()
+
+        self._run(work, done, failed)
+
     def dragEnterEvent(self, event):
         if self._dropped_path(event):
             event.acceptProposedAction()
@@ -421,7 +587,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _dropped_path(event):
         for url in event.mimeData().urls():
-            if url.toLocalFile().lower().endswith(RAW_EXTENSIONS):
+            if url.toLocalFile().lower().endswith(OPENABLE):
                 return url.toLocalFile()
         return None
 
@@ -454,7 +620,8 @@ class MainWindow(QMainWindow):
         load_id, pixels, edits = self._load_id, self._preview, self.edits
         marked = self.marks_toggle.isChecked()
         height, width = self.photo.pixels.shape[:2]
-        full_size = edits.rotate.output_size(width, height)
+        full_size = edits.output_size(width, height)
+        scale = max(pixels.shape) / max(width, height)
 
         def show(image):
             self._preview_image, self._detail_image = image, None
@@ -468,7 +635,7 @@ class MainWindow(QMainWindow):
                 self._render()
 
         self._run(
-            lambda: render_preview(pixels, edits, marked),
+            lambda: render_preview(pixels, edits, scale, marked),
             lambda image: finished(lambda: show(image)),
             lambda message: finished(lambda: self.view.set_message(message)),
         )
@@ -495,7 +662,7 @@ class MainWindow(QMainWindow):
             self._detail_rendering = False
             self.statusBar().showMessage(f"Cannot show full detail: {message}")
 
-        self._run(lambda: render_preview(pixels, edits, marked), done, failed)
+        self._run(lambda: render_preview(pixels, edits, marked=marked), done, failed)
 
     def _save(self):
         try:
@@ -512,7 +679,7 @@ class MainWindow(QMainWindow):
 
     def choose_export(self):
         folder = QSettings().value("export_folder", str(self.photo.path.parent))
-        suggested = str(Path(folder) / f"{self.photo.path.stem}.jpg")
+        suggested = str(Path(folder) / f"{bare_name(self.photo.path)}.jpg")
         jpeg, tiff = "JPEG, 8-bit (*.jpg)", "TIFF, 16-bit (*.tif)"
         path, chosen = QFileDialog.getSaveFileName(self, "Export", suggested, f"{jpeg};;{tiff}")
         if not path:

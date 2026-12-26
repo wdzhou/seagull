@@ -16,7 +16,10 @@ from seagull.core.edits import Edits
 from seagull.core.focus import FocusArea
 from seagull.core.metadata import Metadata
 from seagull.core.raw import Photo, RawError
+from seagull.core.reference import MatchError, Suggestion
 from seagull.core.sidecar import load_edits, save_edits, sidecar_path
+from seagull.core.stack import Result, StackError
+from seagull.core.steps import Sharpen
 from seagull.ui import window as window_module
 
 
@@ -33,7 +36,7 @@ def window(monkeypatch, tmp_path):
         focus = () if "manual" in path.name else (FocusArea(0.75, 0.25, 0.1, 0.1),)
         return Photo(path, np.full((40, 60, 3), 0.1, np.float32), Metadata(), focus)
 
-    monkeypatch.setattr(window_module, "load_raw", fake_load)
+    monkeypatch.setattr(window_module, "load_photo", fake_load)
     win = window_module.MainWindow()
     yield win
     win.close()
@@ -237,3 +240,81 @@ def test_filter_can_be_dragged_and_turned(window, tmp_path):
     window.gnd_guides.setChecked(False)
     assert view._filter is None and window.edits.gnd.stops == 2
     settle(window)
+
+
+def test_sharpening_controls_and_export_size(window, tmp_path):
+    path = tmp_path / "A.NEF"
+    window.open_photo(path)
+    settle(window)
+    assert not window.sharpen_radius.isEnabled()
+    window.export_size.setValue(30)
+    window.sharpen_amount._box.setValue(80)
+    window.sharpen_radius._box.setValue(1.5)
+    settle(window)
+    assert window.sharpen_radius.isEnabled() and window.view._full.toTuple() == (30, 20)
+    window.export_to(tmp_path / "out.jpg")
+    settle(window)
+    assert Image.open(tmp_path / "out.jpg").size == (30, 20)
+    window.close()
+    saved = load_edits(path)
+    assert saved.resize.long_edge == 30
+    assert (saved.sharpen.amount, saved.sharpen.radius) == (80, 1.5)
+
+
+def test_matching_a_reference_fills_in_the_settings(window, tmp_path, monkeypatch):
+    monkeypatch.setattr(window_module, "load_picture", lambda path: np.zeros((20, 30, 3), np.uint8))
+    monkeypatch.setattr(window_module, "suggest", lambda photo, reference: (
+        Suggestion(Sharpen(55, 1.6, 20), False, False) if photo.shape == (20, 30, 3) else None))
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    window.match_reference(tmp_path / "nice.png")
+    assert not window.match_button.isEnabled()
+    settle(window)
+    assert window.edits.sharpen == Sharpen(55, 1.6, 20) and window.edits.resize.long_edge == 30
+    assert window.sharpen_amount._box.value() == 55 and window.match_button.isEnabled()
+    assert "nice.png" in window.match_note.text() and "30 px" in window.match_note.text()
+
+    def refuse(photo, reference):
+        raise MatchError("no edges")
+
+    monkeypatch.setattr(window_module, "suggest", refuse)
+    window.match_reference(tmp_path / "flat.png")
+    settle(window)
+    assert window.match_note.text() == "no edges" and window.edits.sharpen.amount == 55
+    window.open_photo(tmp_path / "B.NEF")
+    settle(window)
+    assert window.match_note.text() == ""
+
+
+def test_stacking_opens_the_result(window, tmp_path, monkeypatch):
+    texts, told = [], []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: told.append(a[-1]))
+    monkeypatch.setattr(window, "_show_stack_progress", lambda *a: texts.append(a))
+
+    def fake(paths, progress):
+        progress("half way")
+        return Result(tmp_path / "A-B.seagull.tif", 2, ("C.NEF",))
+
+    monkeypatch.setattr(window_module, "create_stack", fake)
+    window.stack_burst(["A.NEF", "B.NEF", "C.NEF"])
+    assert not window.controls.isEnabled() and not window.stack_action.isEnabled()
+    settle(window)
+    assert window.photo.path.name == "A-B.seagull.tif" and window.stack_action.isEnabled()
+    assert "C.NEF" in told[0]
+
+
+def test_failed_stack_returns_to_the_open_photo(window, tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+
+    def fail(paths, progress):
+        raise StackError("not one burst")
+
+    monkeypatch.setattr(window_module, "create_stack", fail)
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    window.stack_burst(["A.NEF", "B.NEF"])
+    settle(window)
+    assert warnings == ["not one burst"]
+    assert window.photo.path.name == "A.NEF" and window.controls.isEnabled()
+    assert not window.view._image.isNull()

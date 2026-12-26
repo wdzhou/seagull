@@ -290,3 +290,81 @@ class Look:
         if self.name == self.NONE or self.strength == 0:
             return image
         return load_look(self.name).apply(image, self.strength / 100)
+
+
+@dataclass(frozen=True)
+class Resize:
+    """Shrink the finished photo so its longer side has `long_edge` pixels.
+
+    0 keeps full size, and photos are never enlarged.
+    """
+
+    key: ClassVar[str] = "resize"
+    long_edge: int = 0
+
+    def __post_init__(self):
+        edge = int(_number(self.long_edge, 0, 100_000, "Export size"))
+        object.__setattr__(self, "long_edge", max(edge, 16) if edge else 0)
+
+    def output_size(self, width, height):
+        if self.long_edge == 0 or self.long_edge >= max(width, height):
+            return width, height
+        scale = self.long_edge / max(width, height)
+        return max(1, round(width * scale)), max(1, round(height * scale))
+
+    def apply(self, image):
+        height, width = image.shape[:2]
+        size = self.output_size(width, height)
+        return image if size == (width, height) else cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+
+@dataclass(frozen=True)
+class Sharpen:
+    """Unsharp mask on the brightness of the finished photo, at its final size.
+
+    `amount` is a percentage and `radius` the blur in output pixels. `masking` keeps
+    smooth areas, and so their noise, unsharpened: 0 sharpens everything, 100 only the
+    strongest edges.
+    """
+
+    key: ClassVar[str] = "sharpen"
+    MAX_AMOUNT: ClassVar[float] = 200.0
+    RADIUS_RANGE: ClassVar[tuple] = (0.3, 5.0)
+    amount: float = 0.0
+    radius: float = 1.0
+    masking: float = 30.0
+
+    def __post_init__(self):
+        for name, value in (
+            ("amount", _number(self.amount, 0, self.MAX_AMOUNT, "Sharpening amount")),
+            ("radius", _number(self.radius, *self.RADIUS_RANGE, "Sharpening radius")),
+            ("masking", _number(self.masking, 0, 100, "Sharpening mask")),
+        ):
+            object.__setattr__(self, name, value)
+
+    def apply(self, image, scale=1.0):
+        """`image` is sRGB-encoded, 0..1. `scale` is its size relative to the output."""
+        radius = self.radius * scale
+        if self.amount == 0 or radius < 0.15:
+            return image
+        light = cv2.transform(image, SRGB_LIGHT)
+        detail = light - cv2.GaussianBlur(light, (0, 0), radius)
+        detail *= np.float32(self.amount / 100)
+        if self.masking:
+            detail *= edge_mask(light, self.masking)
+        return np.clip(image + detail[..., None], 0, 1)
+
+
+SRGB_LIGHT = np.float32([[0.299, 0.587, 0.114]])
+
+
+def edge_mask(light, masking):
+    """1 on edges, 0 in smooth areas. `masking` sets how steep an edge must be."""
+    smooth = cv2.GaussianBlur(light, (0, 0), 1.0)
+    steepness = cv2.magnitude(
+        cv2.Sobel(smooth, cv2.CV_32F, 1, 0, scale=1 / 8), cv2.Sobel(smooth, cv2.CV_32F, 0, 1, scale=1 / 8)
+    )
+    limit = 0.1 * (masking / 100) ** 2  # brightness change per pixel
+    # Widened a little, so that the mask covers the whole edge and not just its middle.
+    mask = cv2.dilate(_smoothstep(steepness / limit - 0.5), np.ones((3, 3), np.uint8))
+    return cv2.GaussianBlur(mask, (0, 0), 1.0)

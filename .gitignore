@@ -8,3 +8,6 @@ __pycache__/
 *.nef
 *.ARW
 *.arw
+*.seagull.tif
+*.seagull.json
+/data/
