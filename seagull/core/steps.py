@@ -4,7 +4,8 @@ Each step is a small frozen dataclass holding its settings plus an `apply` that
 maps a float32 linear RGB image to a new one. To add a feature, write a step and
 put it in `edits.PIPELINE`; saving, batch and export pick it up from there.
 
-`apply` never modifies its input.
+`apply` never modifies its input. `per_pixel` says that each output pixel depends only on
+the same input pixel, which lets the image be processed in small pieces.
 """
 
 import math
@@ -13,6 +14,8 @@ from typing import ClassVar
 
 import cv2
 import numpy as np
+
+from .looks import available_looks, load_look
 
 
 def _number(value, low, high, name):
@@ -27,6 +30,7 @@ class Exposure:
     """Multiply linear light by 2^ev, as darktable's exposure module does."""
 
     key: ClassVar[str] = "exposure"
+    per_pixel: ClassVar[bool] = True
     LIMIT: ClassVar[float] = 5.0
     ev: float = 0.0
 
@@ -46,6 +50,7 @@ class Rotate:
     """
 
     key: ClassVar[str] = "rotate"
+    per_pixel: ClassVar[bool] = False
     LIMIT: ClassVar[float] = 15.0
     STEP: ClassVar[float] = 0.05
     quarter_turns: int = 0
@@ -79,6 +84,23 @@ class Rotate:
         )
         return np.maximum(rotated, 0, out=rotated)  # Lanczos can undershoot below black
 
+    def output_size(self, width, height):
+        if self.quarter_turns % 2:
+            width, height = height, width
+        return self.cropped_size(width, height) if self.angle else (width, height)
+
+    def map_point(self, x, y, width, height):
+        """Where a point of the unrotated photo lands. All positions are fractions."""
+        for _ in range(self.quarter_turns):
+            x, y, width, height = 1 - y, x, height, width
+        out_w, out_h = self.cropped_size(width, height) if self.angle else (width, height)
+        theta = math.radians(self.angle)
+        dx, dy = (x - 0.5) * width, (y - 0.5) * height
+        return (
+            0.5 + (math.cos(theta) * dx - math.sin(theta) * dy) / out_w,
+            0.5 + (math.sin(theta) * dx + math.cos(theta) * dy) / out_h,
+        )
+
     def cropped_size(self, width, height):
         theta = math.radians(abs(self.angle))
         cos, sin = math.cos(theta), math.sin(theta)
@@ -96,6 +118,7 @@ class Tone:
     """
 
     key: ClassVar[str] = "tone"
+    per_pixel: ClassVar[bool] = True
     CURVES: ClassVar[tuple] = ("standard", "linear")
     CONTRAST: ClassVar[float] = 1.35
     PIVOT: ClassVar[float] = 0.115
@@ -110,3 +133,24 @@ class Tone:
             return image
         powered = cv2.pow(np.clip(image, 0, 1), self.CONTRAST)
         return powered * np.float32(1 + self.PIVOT) / (powered + np.float32(self.PIVOT))
+
+
+@dataclass(frozen=True)
+class Look:
+    """A film look read from a Lightroom preset, blended in by `strength` percent."""
+
+    key: ClassVar[str] = "look"
+    per_pixel: ClassVar[bool] = True
+    NONE: ClassVar[str] = ""
+    name: str = NONE
+    strength: float = 100.0
+
+    def __post_init__(self):
+        if self.name != self.NONE and self.name not in available_looks():
+            raise ValueError(f"Unknown look {self.name!r}")
+        object.__setattr__(self, "strength", _number(self.strength, 0, 100, "Strength"))
+
+    def apply(self, image):
+        if self.name == self.NONE or self.strength == 0:
+            return image
+        return load_look(self.name).apply(image, self.strength / 100)

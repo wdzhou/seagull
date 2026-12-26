@@ -1,11 +1,15 @@
 """An edit: the full set of step settings for one photo, and how to run it."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields, replace
 
-from .steps import Exposure, Rotate, Tone
+import numpy as np
+
+from .steps import Exposure, Look, Rotate, Tone
 
 # Order of processing. Everything before Tone works in scene-linear light.
-PIPELINE = (Exposure, Rotate, Tone)
+PIPELINE = (Exposure, Rotate, Tone, Look)
+BAND_ROWS = 32
 
 
 @dataclass(frozen=True)
@@ -13,16 +17,40 @@ class Edits:
     exposure: Exposure = field(default_factory=Exposure)
     rotate: Rotate = field(default_factory=Rotate)
     tone: Tone = field(default_factory=Tone)
+    look: Look = field(default_factory=Look)
 
     def change(self, key, **settings) -> "Edits":
         """Return a copy with some settings of one step changed."""
         return replace(self, **{key: replace(getattr(self, key), **settings)})
 
-    def render(self, linear):
-        """Run every step. Input is scene-linear, output is display-linear Rec.2020."""
-        for step in PIPELINE:
-            linear = getattr(self, step.key).apply(linear)
-        return linear
+    def render(self, linear, finish=lambda image: image):
+        """Run every step, then `finish`, which must work on each pixel independently.
+
+        Input is scene-linear, and `finish` receives display-linear Rec.2020. The
+        per-pixel steps at the end run on bands of rows in parallel: a full-size
+        photo then needs a fraction of the memory, and bands fit the processor cache.
+        """
+        steps = [getattr(self, step.key) for step in PIPELINE]
+        split = max((i + 1 for i, step in enumerate(steps) if not step.per_pixel), default=0)
+        for step in steps[:split]:
+            linear = step.apply(linear)
+
+        def work(top):
+            band = linear[top:top + BAND_ROWS]
+            for step in steps[split:]:
+                band = step.apply(band)
+            return finish(band)
+
+        first = work(0)
+        out = np.empty((linear.shape[0], *first.shape[1:]), first.dtype)
+        out[:BAND_ROWS] = first
+
+        def store(top):
+            out[top:top + BAND_ROWS] = work(top)
+
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(store, range(BAND_ROWS, linear.shape[0], BAND_ROWS)))
+        return out
 
     def to_dict(self) -> dict:
         return {step.key: asdict(getattr(self, step.key)) for step in PIPELINE}

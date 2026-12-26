@@ -9,6 +9,7 @@ import tifffile
 from PIL import Image, ImageCms
 
 from .edits import Edits
+from .looks import encode
 from .raw import RAW_EXTENSIONS, Photo
 
 _REC2020_TO_SRGB = np.array(
@@ -25,12 +26,16 @@ FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}
 def to_srgb(image) -> np.ndarray:
     """Encode as sRGB, float32 in 0..1."""
     rgb = np.clip(cv2.transform(image, _REC2020_TO_SRGB), 0, 1)
-    curved = np.float32(1.055) * cv2.pow(rgb, 1 / 2.4) - np.float32(0.055)
-    return np.where(rgb <= 0.0031308, rgb * np.float32(12.92), curved)
+    return encode(rgb)
 
 
 def to_uint(image, dtype) -> np.ndarray:
     return (image * np.iinfo(dtype).max + 0.5).astype(dtype)
+
+
+def develop(pixels, edits: Edits, dtype) -> np.ndarray:
+    """Apply the edits and return finished sRGB integers."""
+    return edits.render(pixels, lambda image: to_uint(to_srgb(image), dtype))
 
 
 def export(photo: Photo, edits: Edits, destination, quality: int = 92) -> Path:
@@ -39,18 +44,19 @@ def export(photo: Photo, edits: Edits, destination, quality: int = 92) -> Path:
     suffix = destination.suffix.lower()
     if suffix in RAW_EXTENSIONS or suffix not in FORMATS:
         raise ValueError(f"Cannot export to {destination.name}: use .jpg or .tif")
-    encoded = to_srgb(edits.render(photo.pixels))
+    dtype = np.uint8 if FORMATS[suffix] == "JPEG" else np.uint16
+    pixels = develop(photo.pixels, edits, dtype)
     # Write beside the destination, then move, so a failed export never leaves
     # half a file or destroys an earlier one.
     temp = destination.with_name(f".{destination.name}.part")
     try:
         if FORMATS[suffix] == "JPEG":
-            Image.fromarray(to_uint(encoded, np.uint8)).save(
+            Image.fromarray(pixels).save(
                 temp, "JPEG", quality=quality, subsampling=0,
                 icc_profile=_srgb_profile(), exif=photo.metadata.to_exif(),
             )
         else:
-            _write_tiff(temp, to_uint(encoded, np.uint16), photo)
+            _write_tiff(temp, pixels, photo)
         os.replace(temp, destination)
     finally:
         temp.unlink(missing_ok=True)

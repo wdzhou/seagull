@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import rawpy
 
+from .focus import FocusArea, read_focus
 from .metadata import Metadata, read_metadata
 
 RAW_EXTENSIONS = (".nef", ".arw")
@@ -20,6 +21,7 @@ class Photo:
     path: Path
     pixels: np.ndarray  # H x W x 3, float32, linear Rec.2020, 1.0 = sensor white
     metadata: Metadata
+    focus: tuple[FocusArea, ...] = ()
 
 
 def load_raw(path) -> Photo:
@@ -36,8 +38,10 @@ def load_raw(path) -> Photo:
                 output_bps=16,
                 output_color=rawpy.ColorSpace.Rec2020,
             )
+            flip = raw.sizes.flip
     except (rawpy.LibRawError, OSError) as exc:
         raise RawError(f"Cannot read {path.name} as a raw photo: {exc}") from exc
     pixels = rgb16.astype(np.float32)
     pixels *= 1.0 / 65535.0
-    return Photo(path, pixels, read_metadata(path))
+    height, width = pixels.shape[:2]
+    return Photo(path, pixels, read_metadata(path), read_focus(path, width, height, flip))

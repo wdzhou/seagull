@@ -26,5 +26,8 @@ seagull-batch = "seagull.batch:main"
 [tool.setuptools.packages.find]
 include = ["seagull*"]
 
+[tool.setuptools.package-data]
+"seagull.looks" = ["*.xmp", "LICENSE", "README.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

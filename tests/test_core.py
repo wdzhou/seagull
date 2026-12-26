@@ -5,11 +5,13 @@ import tifffile
 from PIL import Image
 
 from seagull.core.edits import Edits
+from seagull.core.focus import FocusArea, _nikon, _sony, _turn
+from seagull.core.looks import _CURVE_STEPS, available_looks, load_look, smooth_curve
 from seagull.core.metadata import Metadata
 from seagull.core.output import export, to_srgb
 from seagull.core.raw import Photo, RawError, load_raw
 from seagull.core.sidecar import SidecarError, load_edits, save_edits, sidecar_path
-from seagull.core.steps import Exposure, Rotate, Tone
+from seagull.core.steps import Exposure, Look, Rotate, Tone
 
 
 def flat(value, height=40, width=60):
@@ -145,3 +147,92 @@ def test_bad_raw_file(tmp_path):
         load_raw(bad)
     with pytest.raises(RawError):
         load_raw(tmp_path / "absent.NEF")
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+@pytest.mark.parametrize("angle", [0, 10, -10])
+def test_points_follow_the_picture_through_rotation(turns, angle):
+    image = flat(0, 400, 600)
+    cv2.circle(image, (400, 150), 6, (1, 1, 1), -1)
+    rotate = Rotate(quarter_turns=turns, angle=angle)
+    out = rotate.apply(image)
+    height, width = out.shape[:2]
+    assert rotate.output_size(600, 400) == (width, height)
+    ys, xs = np.nonzero(out[..., 0] > 0.5)
+    x, y = rotate.map_point(400.5 / 600, 150.5 / 400, 600, 400)
+    assert x * width == pytest.approx(xs.mean() + 0.5, abs=1)
+    assert y * height == pytest.approx(ys.mean() + 0.5, abs=1)
+
+
+def nikon_info(schema=7, primary=0, in_focus=()):
+    info = bytearray(84)
+    info[:4], info[6], info[0x44] = b"0101", schema, primary
+    for point in in_focus:
+        info[0x30 + (point - 1) // 8] |= 1 << (point - 1) % 8
+    return bytes(info)
+
+
+def test_nikon_focus_points():
+    def place(area):
+        return round((area.x - 0.5) * 5600), round((area.y - 0.5) * 3728)
+
+    read = lambda info: [place(a) for a in _nikon(info, "<", 5600, 3728)]
+    assert read(nikon_info(primary=1)) == [(0, 0)]
+    assert read(nikon_info(primary=70)) == [(1405, 425)]  # G14
+    assert read(nikon_info(primary=1, in_focus=[5, 9])) == [(0, -850), (0, 850)]  # A9, I9
+    assert read(nikon_info(primary=149)) == [(-2360, -780)]  # A1, outer row spacing
+    assert read(nikon_info(schema=0, primary=1)) == []  # manual focus
+
+
+def test_sony_focus_spot():
+    def tags(mode, area, x=0, y=0):
+        return {0x201B: (bytes([mode]), 0), 0x201C: (bytes([area]), 0),
+                0x201D: (x.to_bytes(2, "little") + y.to_bytes(2, "little"), 0)}
+
+    spot, = _sony(tags(6, 3, 160, 360), "<")
+    assert (spot.x, spot.y) == (0.25, 0.75)
+    assert _sony(tags(0, 3, 160, 360), "<") == ()  # manual focus
+    assert _sony(tags(2, 0), "<") == ()  # wide area: spot unknown
+
+
+def test_focus_area_follows_camera_orientation():
+    area = FocusArea(0.25, 0.1, 0.02, 0.04)
+    assert _turn(area, 0) == area
+    assert _turn(area, 6) == FocusArea(0.9, 0.25, 0.04, 0.02)  # turned clockwise
+    assert _turn(area, 5) == FocusArea(0.1, 0.75, 0.04, 0.02)
+    assert _turn(area, 3) == FocusArea(0.75, 0.9, 0.02, 0.04)
+
+
+def test_smooth_curve_hits_its_points_without_overshoot():
+    points = [(0, 0), (42 / 255, 28 / 255), (128 / 255, 128 / 255), (213 / 255, 230 / 255), (1, 1)]
+    curve = smooth_curve(points)
+    for x, y in points:
+        assert np.interp(x * _CURVE_STEPS, np.arange(_CURVE_STEPS + 1), curve) == pytest.approx(y, abs=1e-3)
+    assert (np.diff(curve) >= 0).all()
+
+
+def test_velvia_adds_contrast_and_colour():
+    assert {"Fuji Velvia 50", "Fuji Velvia 100"} <= set(available_looks())
+    look = Look("Fuji Velvia 50")
+    dark, light = look.apply(flat(0.05)).mean(), look.apply(flat(0.6)).mean()
+    assert dark < 0.05 and light > 0.6
+    green = flat(0) + np.array([0.1, 0.2, 0.08], np.float32)
+    before, after = green[0, 0], look.apply(green)[0, 0]
+    assert after.max() / after.min() > before.max() / before.min()
+    assert np.allclose(look.apply(flat(0)), 0) and np.allclose(look.apply(flat(1)), 1, atol=1e-3)
+
+
+def test_overall_curve_keeps_hue():
+    orange = (flat(0) + np.array([0.8, 0.4, 0.1], np.float32))
+    curved = load_look("Fuji Velvia 50")._overall_curve(orange)
+    hue = lambda image: cv2.cvtColor(image, cv2.COLOR_RGB2HSV)[0, 0, 0]
+    assert hue(curved.astype(np.float32)) == pytest.approx(hue(orange), abs=0.1)
+
+
+def test_look_strength():
+    image = flat(0.1)
+    full, half = Look("Fuji Velvia 50").apply(image), Look("Fuji Velvia 50", 50).apply(image)
+    assert np.allclose(half, (full + image) / 2, atol=1e-6)
+    assert Look("Fuji Velvia 50", 0).apply(image) is image
+    with pytest.raises(ValueError):
+        Look("../evil")

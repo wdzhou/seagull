@@ -4,22 +4,24 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QImage, QKeySequence
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
     QVBoxLayout, QWidget,
 )
 
 from ..core.edits import Edits
-from ..core.output import export, to_srgb, to_uint
+from ..core.output import develop, export
 from ..core.raw import RAW_EXTENSIONS, Photo, load_raw
+from ..core.looks import available_looks
 from ..core.sidecar import SidecarError, load_edits, save_edits
-from ..core.steps import Exposure, Rotate
+from ..core.steps import Exposure, Look, Rotate
 from .widgets import PhotoView, SliderRow
 
 PREVIEW_LONG_EDGE = 2400
 SAVE_DELAY_MS = 500
+DETAIL_DELAY_MS = 150
 
 
 class _Signals(QObject):
@@ -54,7 +56,7 @@ def shrink(pixels, long_edge):
 
 
 def render_preview(pixels, edits) -> QImage:
-    rgb = np.ascontiguousarray(to_uint(to_srgb(edits.render(pixels)), np.uint8))
+    rgb = develop(pixels, edits, np.uint8)
     height, width = rgb.shape[:2]
     return QImage(rgb.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
 
@@ -70,11 +72,16 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._rendering = False
         self._stale = False
+        self._preview_image = None
+        self._detail_image = None  # full size; None until rendered for these edits
+        self._detail_rendering = False
         self._exporting = False
         self._jobs = set()
         self._pool = QThreadPool(self)
         self._save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS)
         self._save_timer.timeout.connect(self._save)
+        self._detail_timer = QTimer(self, singleShot=True, interval=DETAIL_DELAY_MS)
+        self._detail_timer.timeout.connect(self._render_detail)
 
         self.setWindowTitle("Seagull")
         self.resize(1280, 820)
@@ -88,13 +95,25 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         self.view = PhotoView()
-        self.exposure = SliderRow("Exposure", Exposure.LIMIT, 0.05, " EV")
-        self.straighten = SliderRow("Straighten", Rotate.LIMIT, Rotate.STEP, "°")
+        self.exposure = SliderRow("Exposure", -Exposure.LIMIT, Exposure.LIMIT, 0.05, " EV")
+        self.straighten = SliderRow("Straighten", -Rotate.LIMIT, Rotate.LIMIT, Rotate.STEP, "°")
         self.left_button = QPushButton("⟲ 90°")
         self.right_button = QPushButton("⟳ 90°")
         self.tone = QComboBox()
         self.tone.addItem("Standard", "standard")
         self.tone.addItem("Linear (no curve)", "linear")
+        self.look = QComboBox()
+        self.look.addItem("None", Look.NONE)
+        for name in available_looks():
+            self.look.addItem(name, name)
+        self.strength = SliderRow("Look strength", 0, 100, 1, " %", default=100)
+        self.focus_toggle = QCheckBox("Show focus point")
+        self.focus_note = QLabel("Not recorded for this photo")
+        self.out_button = QPushButton("−")
+        self.in_button = QPushButton("+")
+        self.fit_button = QPushButton("Fit")
+        self.actual_button = QPushButton("100%")
+        self.zoom_label = QLabel()
         self.reset_button = QPushButton("Reset all")
         self.export_button = QPushButton("Export…")
         self.info = QLabel()
@@ -106,6 +125,14 @@ class MainWindow(QMainWindow):
         self.left_button.clicked.connect(lambda: self._turn(-1))
         self.right_button.clicked.connect(lambda: self._turn(1))
         self.tone.activated.connect(lambda _: self._change("tone", curve=self.tone.currentData()))
+        self.look.activated.connect(lambda _: self._change("look", name=self.look.currentData()))
+        self.strength.changed.connect(lambda v: self._change("look", strength=v))
+        self.focus_toggle.toggled.connect(lambda _: self._refresh_focus())
+        self.out_button.clicked.connect(self.view.zoom_out)
+        self.in_button.clicked.connect(self.view.zoom_in)
+        self.fit_button.clicked.connect(self.view.fit)
+        self.actual_button.clicked.connect(self._zoom_actual)
+        self.view.zoomed.connect(self._zoom_changed)
         self.reset_button.clicked.connect(lambda: self._set_edits(Edits()))
         self.export_button.clicked.connect(self.choose_export)
 
@@ -115,13 +142,33 @@ class MainWindow(QMainWindow):
         tone_row = QHBoxLayout()
         tone_row.addWidget(QLabel("Tone"))
         tone_row.addWidget(self.tone, 1)
+        look_row = QHBoxLayout()
+        look_row.addWidget(QLabel("Look"))
+        look_row.addWidget(self.look, 1)
+        zoom_row = QHBoxLayout()
+        for button in (self.out_button, self.in_button, self.fit_button, self.actual_button):
+            button.setMinimumWidth(0)
+            zoom_row.addWidget(button)
+        zoom_title = QHBoxLayout()
+        zoom_title.addWidget(QLabel("Zoom"))
+        zoom_title.addStretch()
+        zoom_title.addWidget(self.zoom_label)
+        view_box = QVBoxLayout()
+        view_box.setSpacing(6)
+        view_box.addLayout(zoom_title)
+        view_box.addLayout(zoom_row)
+        view_box.addWidget(self.focus_toggle)
+        view_box.addWidget(self.focus_note)
 
         self.controls = QWidget()
         column = QVBoxLayout(self.controls)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(16)
+        column.addLayout(view_box)
         column.addWidget(self.exposure)
         column.addLayout(tone_row)
+        column.addLayout(look_row)
+        column.addWidget(self.strength)
         column.addWidget(self.straighten)
         column.addLayout(turns)
         column.addWidget(self.reset_button)
@@ -156,7 +203,13 @@ class MainWindow(QMainWindow):
         action(file_menu, "Open…", "Ctrl+O", self.choose_photo)  # Ctrl is ⌘ on macOS
         self.export_action = action(file_menu, "Export…", "Ctrl+E", self.choose_export)
         photo_menu = self.menuBar().addMenu("Photo")
+        view_menu = self.menuBar().addMenu("View")
         self.photo_actions = [
+            action(view_menu, "Zoom In", "Ctrl+=", self.view.zoom_in),
+            action(view_menu, "Zoom Out", "Ctrl+-", self.view.zoom_out),
+            action(view_menu, "Fit", "Ctrl+0", self.view.fit),
+            action(view_menu, "100%", "Ctrl+1", self._zoom_actual),
+            action(view_menu, "Show Focus Point", "F", self.focus_toggle.toggle),
             action(photo_menu, "Rotate Left", "Ctrl+[", lambda: self._turn(-1)),
             action(photo_menu, "Rotate Right", "Ctrl+]", lambda: self._turn(1)),
         ]
@@ -171,6 +224,62 @@ class MainWindow(QMainWindow):
         self.exposure.set_value(self.edits.exposure.ev)
         self.straighten.set_value(self.edits.rotate.angle)
         self.tone.setCurrentIndex(self.tone.findData(self.edits.tone.curve))
+        self.look.setCurrentIndex(self.look.findData(self.edits.look.name))
+        self.strength.set_value(self.edits.look.strength)
+        self.strength.setEnabled(self.edits.look.name != Look.NONE)
+        self._refresh_focus()
+
+    # --- zoom and focus point ---------------------------------------------
+
+    def _focus_boxes(self):
+        """The camera's focus areas, moved to where rotation has put them."""
+        height, width = self.photo.pixels.shape[:2]
+        rotate = self.edits.rotate
+        out_w, out_h = rotate.output_size(width, height)
+        boxes = []
+        for area in self.photo.focus:
+            x, y = rotate.map_point(area.x, area.y, width, height)
+            w, h = area.width * width, area.height * height
+            if rotate.quarter_turns % 2:
+                w, h = h, w
+            w, h = w / out_w, h / out_h
+            boxes.append(QRectF(x - w / 2, y - h / 2, w, h))
+        return boxes
+
+    def _refresh_focus(self):
+        recorded = self.photo is not None and bool(self.photo.focus)
+        shown = self.focus_toggle.isChecked()
+        self.view.set_focus_boxes(self._focus_boxes() if shown and recorded else [])
+        self.focus_note.setVisible(shown and self.photo is not None and not recorded)
+
+    def _zoom_actual(self):
+        """Go to 100%, on the focus point when it is being shown."""
+        centre = None
+        if self.focus_toggle.isChecked() and self.photo is not None and self.photo.focus:
+            boxes = self._focus_boxes()
+            centre = sum((b.center() for b in boxes), QPointF()) / len(boxes)
+        self.view.zoom_to(1.0, centre=centre)
+
+    def _zoom_changed(self):
+        percent = f"{self.view.zoom * 100:.0f}%"
+        self.zoom_label.setText(f"Fit ({percent})" if self.view.is_fitted else percent)
+        self._show_best()
+
+    def _needs_detail(self):
+        """Whether the zoom shows more than the reduced preview holds."""
+        if self.photo is None or self._loading:
+            return False
+        return self.view.zoom > max(self._preview.shape) / max(self.photo.pixels.shape) * 1.05
+
+    def _show_best(self):
+        """Show the full-size render when zoomed in, asking for it if there is none."""
+        if self._preview_image is None:
+            return
+        detail = self._needs_detail()
+        if detail and self._detail_image is None:
+            self._detail_timer.start()
+        self.view.swap_image(self._detail_image if detail and self._detail_image
+                             else self._preview_image)
 
     # --- background work --------------------------------------------------
 
@@ -201,6 +310,7 @@ class MainWindow(QMainWindow):
         self._load_id += 1
         load_id = self._load_id
         self._loading = True
+        self._preview_image = self._detail_image = None
         self._refresh_controls()
         self.view.set_message(f"Opening {path.name}…")
 
@@ -223,6 +333,7 @@ class MainWindow(QMainWindow):
             height, width = self.photo.pixels.shape[:2]
             self.info.setText(f"{path.name}\n{self.photo.metadata.summary}\n{width} × {height}")
             self._refresh_controls()
+            self.view.fit()
             self._render()
             if problem:
                 QMessageBox.warning(
@@ -277,25 +388,53 @@ class MainWindow(QMainWindow):
             self._save_timer.start()
 
     def _render(self):
-        """Render the latest edits, skipping any that a drag has already passed."""
+        """Render the preview, skipping any edits that a drag has already passed."""
         if self._rendering:
             self._stale = True
             return
         self._rendering, self._stale = True, False
         load_id, pixels, edits = self._load_id, self._preview, self.edits
+        height, width = self.photo.pixels.shape[:2]
+        full_size = edits.rotate.output_size(width, height)
 
-        def finished(show):
+        def show(image):
+            self._preview_image, self._detail_image = image, None
+            self.view.set_image(image, full_size)
+
+        def finished(action):
             self._rendering = False
             if load_id == self._load_id:
-                show()
+                action()
             if self._stale and self._preview is not None and not self._loading:
                 self._render()
 
         self._run(
             lambda: render_preview(pixels, edits),
-            lambda image: finished(lambda: self.view.set_image(image)),
+            lambda image: finished(lambda: show(image)),
             lambda message: finished(lambda: self.view.set_message(message)),
         )
+
+    def _render_detail(self):
+        """Render at full size, once edits and zoom have been still for a moment.
+
+        This runs beside the preview, so sliders stay quick meanwhile.
+        """
+        if self._detail_rendering or self._detail_image or not self._needs_detail():
+            return
+        self._detail_rendering = True
+        load_id, pixels, edits = self._load_id, self.photo.pixels, self.edits
+
+        def done(image):
+            self._detail_rendering = False
+            if load_id == self._load_id and edits == self.edits and not self._rendering:
+                self._detail_image = image
+            self._show_best()  # asks again if this one came too late
+
+        def failed(message):
+            self._detail_rendering = False
+            self.statusBar().showMessage(f"Cannot show full detail: {message}")
+
+        self._run(lambda: render_preview(pixels, edits), done, failed)
 
     def _save(self):
         try:

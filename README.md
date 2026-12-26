@@ -18,7 +18,12 @@ First-time setup (Python 3.11 or later):
 - Open with ⌘O or drag a photo in. Export with ⌘E to 8-bit JPEG or 16-bit TIFF, both sRGB.
 - Exposure: ±5 EV. Straighten: ±15° in 0.05° steps, cropped to hide empty corners.
   Rotate by quarter turns with ⌘[ and ⌘].
-- Double-click a slider to zero it.
+- Double-click a slider to reset it.
+- Zoom with ⌘+ and ⌘−, pinch, or a mouse wheel. ⌘0 fits the window and ⌘1 shows 100%.
+  Double-click the photo to switch between the two; drag to move around.
+- "Show focus point" (F) marks where the camera focused. With it on, 100% goes straight there.
+  Manual focus, and the A7 II's wide and zone modes, record no point.
+- Look applies a film look such as Fuji Velvia 50, with adjustable strength.
 - The original is never changed. Edits save automatically to `<photo>.seagull.json` beside it.
 
 Export many photos with their saved edits:
@@ -30,7 +35,7 @@ Export many photos with their saved edits:
 `seagull/core` is the image engine and never imports Qt; `seagull/ui` is the window. The
 window and the batch command run the same pipeline:
 
-    raw decode -> exposure -> rotate -> tone -> sRGB -> file
+    raw decode -> exposure -> rotate -> tone -> look -> sRGB -> file
 
 Pixels are float32 linear Rec.2020 until the tone step. To add a feature, write a step in
 `core/steps.py` and add it to `Edits` and `PIPELINE` in `core/edits.py`; saving, export and
@@ -39,11 +44,14 @@ batch then pick it up, and the window needs a control for it.
 darktable is the reference for how features should behave. Decoding uses LibRaw with all
 per-image automatic adjustments off, so one edit gives the same result across a shoot.
 
+Looks are Lightroom `.xmp` presets in `seagull/looks`; drop another one in to add it to the
+menu. Only the curves and colour settings are used, and the colour settings are approximated:
+see `core/looks.py`. Focus positions come from the maker notes: see `core/focus.py`.
+
 ## Test
 
     .venv/bin/pytest
 
 ## Planned
 
-Split GND, film looks (Lightroom `.xmp` presets and HaldCLUT, starting with Velvia), and
-sharpening matched to a reference image.
+Split GND, and sharpening matched to a reference image.

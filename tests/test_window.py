@@ -8,11 +8,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PIL import Image
-from PySide6.QtCore import QSettings, QThread
+from PySide6.QtCore import QPointF, QSettings, QThread
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from seagull.core.edits import Edits
+from seagull.core.focus import FocusArea
 from seagull.core.metadata import Metadata
 from seagull.core.raw import Photo, RawError
 from seagull.core.sidecar import load_edits, save_edits, sidecar_path
@@ -29,7 +30,8 @@ def window(monkeypatch, tmp_path):
     def fake_load(path):
         if "bad" in path.name:
             raise RawError("nope")
-        return Photo(path, np.full((40, 60, 3), 0.1, np.float32), Metadata())
+        focus = () if "manual" in path.name else (FocusArea(0.75, 0.25, 0.1, 0.1),)
+        return Photo(path, np.full((40, 60, 3), 0.1, np.float32), Metadata(), focus)
 
     monkeypatch.setattr(window_module, "load_raw", fake_load)
     win = window_module.MainWindow()
@@ -39,7 +41,7 @@ def window(monkeypatch, tmp_path):
 
 def settle(win):
     deadline = time.monotonic() + 5
-    while win._jobs or win._rendering:
+    while win._jobs or win._rendering or win._detail_timer.isActive():
         assert time.monotonic() < deadline, "background work did not finish"
         QTest.qWait(5)
 
@@ -91,7 +93,7 @@ def test_results_arrive_on_the_window_thread(window, tmp_path, monkeypatch):
     show = window.view.set_image
     monkeypatch.setattr(
         window.view, "set_image",
-        lambda image: (threads.append(QThread.currentThread()), show(image)),
+        lambda *args: (threads.append(QThread.currentThread()), show(*args)),
     )
     window.open_photo(tmp_path / "A.NEF")
     settle(window)
@@ -113,3 +115,81 @@ def test_export(window, tmp_path):
     settle(window)
     assert Image.open(tmp_path / "out.jpg").size == (60, 40)
     assert window.export_button.isEnabled()
+
+
+def test_look_is_applied_and_saved(window, tmp_path):
+    path = tmp_path / "A.NEF"
+    window.open_photo(path)
+    settle(window)
+    assert not window.strength.isEnabled()
+    before = window.view._image.pixelColor(5, 5)
+    index = window.look.findData("Fuji Velvia 50")
+    window.look.setCurrentIndex(index)
+    window.look.activated.emit(index)
+    settle(window)
+    assert window.strength.isEnabled()
+    assert window.view._image.pixelColor(5, 5) != before
+    window.close()
+    assert load_edits(path).look.name == "Fuji Velvia 50"
+
+
+def test_focus_box_follows_rotation(window, tmp_path):
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    assert window.view._focus == []
+    window.focus_toggle.setChecked(True)
+    centre = window.view._focus[0].center()
+    assert (centre.x(), centre.y()) == pytest.approx((0.75, 0.25))
+    window.right_button.click()
+    centre = window.view._focus[0].center()
+    assert (centre.x(), centre.y()) == pytest.approx((0.75, 0.75))
+    window.open_photo(tmp_path / "manual.NEF")
+    settle(window)
+    assert window.view._focus == [] and not window.focus_note.isHidden()
+
+
+@pytest.fixture
+def small_preview(monkeypatch):
+    monkeypatch.setattr(window_module, "PREVIEW_LONG_EDGE", 30)
+
+
+def test_zooming_in_brings_full_detail(small_preview, window, tmp_path):
+    view = window.view
+    view.resize(500, 400)
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    # The 60 px photo is enlarged to fit, so full detail is wanted at once.
+    assert view.is_fitted and view._image.width() == 60
+    window.exposure._box.setValue(1)
+    settle(window)
+    assert view._image.width() == 60
+    assert view._image.pixelColor(5, 5) == window._preview_image.pixelColor(5, 5)
+
+
+def test_zoom_controls(window, tmp_path):
+    view = window.view
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    view._full = view._full * 100  # pretend the photo is 6000 x 4000
+    fitted = view.zoom
+    assert fitted < 0.5
+    view.zoom_to(1.0, QPointF(10, 10))
+    assert view.zoom == 1 and not view.is_fitted
+    spot = QPointF(300, 200)
+    before = view._to_photo(spot)
+    view.zoom_to(2.0, spot)
+    after = view._to_photo(spot)
+    assert (after.x(), after.y()) == pytest.approx((before.x(), before.y()), abs=1e-6)
+    view._pan(QPointF(1e6, 1e6))  # cannot drag the photo out of view
+    corner = view._to_photo(QPointF(0, 0))
+    assert (corner.x(), corner.y()) == pytest.approx((0, 0), abs=1e-6)
+    window.focus_toggle.setChecked(True)
+    window.actual_button.click()
+    assert view.zoom == 1
+    assert (view._centre.x(), view._centre.y()) == pytest.approx((0.75, 0.25))
+    for _ in range(12):
+        view.zoom_out()
+    assert view.is_fitted and view.zoom == fitted
+    for _ in range(12):
+        view.zoom_in()
+    assert view.zoom == view.MAX_ZOOM
