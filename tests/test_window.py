@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PIL import Image
-from PySide6.QtCore import QPointF, QSettings, QThread
+from PySide6.QtCore import QPointF, QSettings, Qt, QThread
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -193,3 +193,47 @@ def test_zoom_controls(window, tmp_path):
     for _ in range(12):
         view.zoom_in()
     assert view.zoom == view.MAX_ZOOM
+
+
+def test_marks_are_only_on_screen(window, tmp_path):
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    window.exposure._box.setValue(5)  # everything clips
+    settle(window)
+    assert window.view._image.pixelColor(5, 5).getRgb()[:3] == (255, 255, 255)
+    window.marks_toggle.setChecked(True)
+    settle(window)
+    assert window.view._image.pixelColor(5, 5).getRgb()[:3] == (255, 40, 40)
+    window.export_to(tmp_path / "out.jpg")
+    settle(window)
+    assert Image.open(tmp_path / "out.jpg").getpixel((5, 5)) == (255, 255, 255)
+    window.marks_toggle.setChecked(False)
+    settle(window)
+    assert window.view._image.pixelColor(5, 5).getRgb()[:3] == (255, 255, 255)
+
+
+def test_filter_can_be_dragged_and_turned(window, tmp_path):
+    view, left = window.view, Qt.MouseButton.LeftButton
+    window.open_photo(tmp_path / "A.NEF")
+    settle(window)
+    assert view._filter is None
+    window.gnd_stops._box.setValue(2)
+
+    def drag(start, end):
+        QTest.mousePress(view, left, pos=start.toPoint())
+        QTest.mouseMove(view, end.toPoint())
+        QTest.mouseRelease(view, left, pos=end.toPoint())
+
+    start = view._filter_centre()
+    drag(start, start - QPointF(0, view._target().height() / 4))
+    assert window.edits.gnd.y == pytest.approx(0.25, abs=0.01)
+    centre = view._filter_centre()
+    drag(centre + QPointF(view.HANDLE, 0), centre + QPointF(80, 80))
+    assert window.edits.gnd.angle == pytest.approx(45, abs=1)
+    assert window.gnd_angle._box.value() == window.edits.gnd.angle
+    window.right_button.click()
+    assert window.edits.gnd.angle == pytest.approx(135, abs=1)
+    assert window.edits.gnd.x == pytest.approx(0.75, abs=0.01)
+    window.gnd_guides.setChecked(False)
+    assert view._filter is None and window.edits.gnd.stops == 2
+    settle(window)

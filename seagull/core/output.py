@@ -20,6 +20,9 @@ _REC2020_TO_SRGB = np.array(
     ],
     dtype=np.float32,
 )
+# Where the overlay starts, in finished 0..255 brightness.
+HIGHLIGHT_FROM, SHADOW_TO = 205, 38
+_RED, _BLUE = (255, 40, 40), (40, 90, 255)
 FORMATS = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}
 
 
@@ -36,6 +39,26 @@ def to_uint(image, dtype) -> np.ndarray:
 def develop(pixels, edits: Edits, dtype) -> np.ndarray:
     """Apply the edits and return finished sRGB integers."""
     return edits.render(pixels, lambda image: to_uint(to_srgb(image), dtype))
+
+
+def develop_marked(pixels, edits: Edits) -> np.ndarray:
+    """An 8-bit rendering for the screen with highlight and shadow areas coloured."""
+    return edits.render(pixels, lambda image: mark_tones(to_uint(to_srgb(image), np.uint8)))
+
+
+def mark_tones(rgb) -> np.ndarray:
+    """Tint highlights red and shadows blue. Clipped pixels, which hold no detail in at
+    least one channel (white) or in any channel (black), become solid."""
+    light = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    out = rgb.copy()
+    for area, colour, amount in (
+        (light >= HIGHLIGHT_FROM, _RED, 0.4),
+        (light <= SHADOW_TO, _BLUE, 0.4),
+        (rgb.max(axis=2) == 255, _RED, 1.0),
+        (rgb.max(axis=2) == 0, _BLUE, 1.0),
+    ):
+        out[area] = (rgb[area] * (1 - amount) + np.array(colour) * amount).astype(np.uint8)
+    return out
 
 
 def export(photo: Photo, edits: Edits, destination, quality: int = 92) -> Path:

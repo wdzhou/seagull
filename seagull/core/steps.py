@@ -9,13 +9,13 @@ the same input pixel, which lets the image be processed in small pieces.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import cv2
 import numpy as np
 
-from .looks import available_looks, load_look
+from .looks import LUMA, available_looks, load_look
 
 
 def _number(value, low, high, name):
@@ -106,6 +106,132 @@ class Rotate:
         cos, sin = math.cos(theta), math.sin(theta)
         scale = min(width / (width * cos + height * sin), height / (width * sin + height * cos))
         return max(1, int(width * scale)), max(1, int(height * scale))
+
+
+@dataclass(frozen=True)
+class Gnd:
+    """A graduated neutral density filter: darkens one side of a line.
+
+    The line passes through (x, y), given as fractions of the rotated photo. At angle
+    0 it is level and darkens above; positive angles turn it clockwise. `softness` is
+    the width of the transition as a percentage of the photo's shorter side, so 0 is
+    a hard split.
+    """
+
+    key: ClassVar[str] = "gnd"
+    per_pixel: ClassVar[bool] = False
+    MAX_STOPS: ClassVar[float] = 5.0
+    stops: float = 0.0
+    x: float = 0.5
+    y: float = 0.5
+    angle: float = 0.0
+    softness: float = 30.0
+
+    def __post_init__(self):
+        angle = _number(self.angle, -math.inf, math.inf, "Filter angle")
+        for name, value in (
+            ("stops", _number(self.stops, 0, self.MAX_STOPS, "Filter strength")),
+            ("x", _number(self.x, 0, 1, "Filter position")),
+            ("y", _number(self.y, 0, 1, "Filter position")),
+            ("angle", 180 - (180 - angle) % 360),  # into -180 < angle <= 180
+            ("softness", _number(self.softness, 0, 100, "Filter softness")),
+        ):
+            object.__setattr__(self, name, value)
+
+    def turned(self, direction) -> "Gnd":
+        """The same filter after the photo makes a quarter turn (1 = clockwise)."""
+        if self.stops == 0:
+            return self  # not in use, so it should still start out level
+        x, y = (1 - self.y, self.x) if direction == 1 else (self.y, 1 - self.x)
+        return replace(self, x=x, y=y, angle=self.angle + 90 * direction)
+
+    def apply(self, image):
+        if self.stops == 0:
+            return image
+        height, width = image.shape[:2]
+        theta = math.radians(self.angle)
+        # Distance from the line, positive on the dark side, in transition widths.
+        band = max(self.softness / 100 * min(width, height), 1.0)
+        across = (np.arange(width, dtype=np.float32) + 0.5 - self.x * width) * (math.sin(theta) / band)
+        down = (np.arange(height, dtype=np.float32) + 0.5 - self.y * height) * (math.cos(theta) / band)
+        t = np.clip(across[None, :] - down[:, None] + 0.5, 0, 1).astype(np.float32)
+        t = t * t * (3 - 2 * t)
+        return image * np.exp2(np.float32(-self.stops) * t)[..., None]
+
+
+@dataclass(frozen=True)
+class HighlightsShadows:
+    """Brighten or darken the bright and the dark regions separately, -100 to 100.
+
+    Each pixel is adjusted by the brightness of its surroundings, not its own, so
+    local contrast survives. The surroundings come from a guided filter, which stops
+    at strong edges and so avoids halos.
+    """
+
+    key: ClassVar[str] = "highlights_shadows"
+    per_pixel: ClassVar[bool] = False
+    # Regions in stops below sensor white. The standard tone curve shows -4 as a mid
+    # grey. Slopes stay well under one stop per stop, so tones never swap order.
+    MIDDLE: ClassVar[float] = -4.0
+    BRIGHT: ClassVar[float] = -0.5
+    DARK: ClassVar[float] = -8.0
+    HIGHLIGHT_STOPS: ClassVar[float] = 1.5
+    SHADOW_STOPS: ClassVar[float] = 2.0
+    highlights: float = 0.0
+    shadows: float = 0.0
+
+    def __post_init__(self):
+        for name in ("highlights", "shadows"):
+            value = _number(getattr(self, name), -100, 100, name.capitalize())
+            object.__setattr__(self, name, value)
+
+    def apply(self, image):
+        if self.highlights == 0 and self.shadows == 0:
+            return image
+        around = surrounding_stops(image)
+        bright = _smoothstep((around - self.MIDDLE) / (self.BRIGHT - self.MIDDLE))
+        dark = _smoothstep((around - self.MIDDLE) / (self.DARK - self.MIDDLE))
+        change = (
+            bright * np.float32(self.highlights / 100 * self.HIGHLIGHT_STOPS)
+            + dark * np.float32(self.shadows / 100 * self.SHADOW_STOPS)
+        )
+        return image * np.exp2(change)[..., None]
+
+
+def _smoothstep(t):
+    t = np.clip(t, 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def _stops(image):
+    luminance = cv2.transform(image, LUMA)
+    return cv2.log(np.maximum(luminance, 2.0**-14)) * np.float32(1 / math.log(2))
+
+
+def surrounding_stops(image):
+    """Brightness around each pixel in stops, smooth except across strong edges.
+
+    A guided filter whose coefficients are computed on a small copy, so the preview
+    and the full-size photo get the same result.
+    """
+    height, width = image.shape[:2]
+    scale = min(1, 600 / max(height, width))
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    small = _stops(cv2.resize(image, size, interpolation=cv2.INTER_AREA))
+    radius = max(size) // 25
+
+    def blur(channel):
+        return cv2.blur(channel, (2 * radius + 1, 2 * radius + 1))
+
+    mean = blur(small)
+    variance = np.maximum(blur(small * small) - mean * mean, 0)
+    slope = variance / (variance + np.float32(1.0))  # edges under about 1 stop are smoothed
+    slope, offset = blur(slope), blur(mean - slope * mean)
+    full = (width, height)
+    return (
+        cv2.resize(slope, full, interpolation=cv2.INTER_LINEAR) * _stops(image)
+        + cv2.resize(offset, full, interpolation=cv2.INTER_LINEAR)
+    )
 
 
 @dataclass(frozen=True)

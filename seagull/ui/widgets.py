@@ -1,12 +1,15 @@
 """Reusable pieces of the window."""
 
+import math
+
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSizeF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QDoubleSpinBox, QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
 
 class PhotoView(QWidget):
-    """Shows the photo, fitted or zoomed, with optional level grid and focus boxes.
+    """Shows the photo, fitted or zoomed, with optional level grid, focus boxes
+    and a graduated filter to drag.
 
     Zoom is display pixels per photo pixel, so 1.0 is true 100%, also on Retina
     screens. The image drawn may be smaller than the photo; `full_size` says how
@@ -14,6 +17,10 @@ class PhotoView(QWidget):
     """
 
     zoomed = Signal()
+    filter_moved = Signal(float, float)  # new line position, as fractions of the photo
+    filter_turned = Signal(float)  # new angle in degrees
+    HANDLE = 110  # distance from the filter's centre to its turning handle
+    REACH = 10  # how near the mouse must be to grab something
     GRID = 8
     MARGIN = 16
     MAX_ZOOM = 8.0
@@ -30,6 +37,10 @@ class PhotoView(QWidget):
         self._zoom = None  # None fits the photo to the window
         self._centre = QPointF(0.5, 0.5)  # photo position at the middle, as fractions
         self._drag = None
+        self._filter = None
+        self._filter_drag = None  # "move", "turn" or None
+        self._grab_offset = QPointF()
+        self.setMouseTracking(True)
 
     # --- content ----------------------------------------------------------
 
@@ -55,6 +66,65 @@ class PhotoView(QWidget):
         """Boxes as QRectF in fractions of the photo."""
         self._focus = boxes
         self.update()
+
+    # --- graduated filter -------------------------------------------------
+
+    def set_filter(self, gnd):
+        """Show the guides of a filter (a `steps.Gnd`), or none."""
+        self._filter = gnd
+        self.update()
+
+    def _filter_centre(self):
+        target = self._target()
+        return QPointF(
+            target.left() + self._filter.x * target.width(),
+            target.top() + self._filter.y * target.height(),
+        )
+
+    def _filter_directions(self):
+        """Unit vectors along the line and towards the dark side."""
+        theta = math.radians(self._filter.angle)
+        cos, sin = math.cos(theta), math.sin(theta)
+        return QPointF(cos, sin), QPointF(sin, -cos)
+
+    def _filter_part_at(self, position):
+        if self._filter is None or self._image.isNull():
+            return None
+        along, dark = self._filter_directions()
+        offset = position - self._filter_centre()
+        handle = offset - along * self.HANDLE
+        if math.hypot(handle.x(), handle.y()) <= self.REACH:
+            return "turn"
+        return "move" if abs(QPointF.dotProduct(offset, dark)) <= self.REACH else None
+
+    def _drag_filter(self, position):
+        if self._filter_drag == "move":
+            at = self._to_photo(position - self._grab_offset)
+            self.filter_moved.emit(min(max(at.x(), 0), 1), min(max(at.y(), 0), 1))
+        else:
+            offset = position - self._filter_centre()
+            self.filter_turned.emit(math.degrees(math.atan2(offset.y(), offset.x())))
+
+    def _paint_filter(self, painter, target):
+        along, dark = self._filter_directions()
+        centre = self._filter_centre()
+        half = self._filter.softness / 200 * min(target.width(), target.height())
+        reach = along * (target.width() + target.height())
+        painter.save()
+        painter.setClipRect(target)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for shift, style in ((0, Qt.PenStyle.SolidLine), (half, Qt.PenStyle.DashLine),
+                             (-half, Qt.PenStyle.DashLine)):
+            middle = centre + dark * shift
+            for colour, width in ((QColor(0, 0, 0, 120), 3), (QColor(255, 255, 255, 220), 1)):
+                painter.setPen(QPen(colour, width, style))
+                painter.drawLine(middle - reach, middle + reach)
+        painter.setPen(QPen(QColor(0, 0, 0, 160), 1))
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(centre, 5, 5)
+        painter.setBrush(QColor(255, 190, 60))
+        painter.drawEllipse(centre + along * self.HANDLE, 6, 6)
+        painter.restore()
 
     # --- zoom -------------------------------------------------------------
 
@@ -166,20 +236,33 @@ class PhotoView(QWidget):
             self._pan(QPointF(event.pixelDelta()))
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and not self.is_fitted:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._filter_drag = self._filter_part_at(event.position())
+        if self._filter_drag:
+            self._grab_offset = event.position() - self._filter_centre()
+        elif not self.is_fitted:
             self._drag = event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, event):
-        if self._drag is not None:
+        if self._filter_drag:
+            self._drag_filter(event.position())
+        elif self._drag is not None:
             self._pan(event.position() - self._drag)
             self._drag = event.position()
+        else:
+            shape = {"move": Qt.CursorShape.SizeAllCursor, "turn": Qt.CursorShape.PointingHandCursor}
+            part = self._filter_part_at(event.position())
+            self.setCursor(shape[part]) if part else self.unsetCursor()
 
     def mouseReleaseEvent(self, _event):
-        self._drag = None
+        self._drag = self._filter_drag = None
         self.unsetCursor()
 
     def mouseDoubleClickEvent(self, event):
+        if self._filter_part_at(event.position()):
+            return
         if self.is_fitted:
             self.zoom_to(1.0, event.position())
         else:
@@ -206,6 +289,8 @@ class PhotoView(QWidget):
                 y = target.top() + target.height() * i / self.GRID
                 painter.drawLine(QPointF(x, target.top()), QPointF(x, target.bottom()))
                 painter.drawLine(QPointF(target.left(), y), QPointF(target.right(), y))
+        if self._filter is not None:
+            self._paint_filter(painter, target)
         for box in self._focus:
             outline = QRectF(
                 target.left() + box.left() * target.width(),

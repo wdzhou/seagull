@@ -5,10 +5,10 @@ from dataclasses import asdict, dataclass, field, fields, replace
 
 import numpy as np
 
-from .steps import Exposure, Look, Rotate, Tone
+from .steps import Exposure, Gnd, HighlightsShadows, Look, Rotate, Tone
 
 # Order of processing. Everything before Tone works in scene-linear light.
-PIPELINE = (Exposure, Rotate, Tone, Look)
+PIPELINE = (Exposure, Rotate, Gnd, HighlightsShadows, Tone, Look)
 BAND_ROWS = 32
 
 
@@ -16,6 +16,8 @@ BAND_ROWS = 32
 class Edits:
     exposure: Exposure = field(default_factory=Exposure)
     rotate: Rotate = field(default_factory=Rotate)
+    gnd: Gnd = field(default_factory=Gnd)
+    highlights_shadows: HighlightsShadows = field(default_factory=HighlightsShadows)
     tone: Tone = field(default_factory=Tone)
     look: Look = field(default_factory=Look)
 

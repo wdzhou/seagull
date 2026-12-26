@@ -28,7 +28,7 @@ _HUE_DEGREES = 30.0  # hue slider at 100: roughly one colour name along
 _LUMINANCE = 0.5  # luminance slider at 100, on a fully saturated colour
 _TINT = 0.25  # colour grading saturation at 100
 _CURVE_STEPS = 4096
-_LUMA = np.array([[0.2627, 0.6780, 0.0593]], np.float32)  # Rec.2020
+LUMA = np.array([[0.2627, 0.6780, 0.0593]], np.float32)  # Rec.2020
 
 
 def encode(linear):
@@ -76,7 +76,7 @@ class PresetLook:
         hue = (hue + self.hue[band]) % 360
         rgb = cv2.cvtColor(cv2.merge([hue, saturation, value]), cv2.COLOR_HSV2RGB)
 
-        light = np.clip(cv2.transform(rgb, _LUMA), 0, 1)[..., None]
+        light = np.clip(cv2.transform(rgb, LUMA), 0, 1)[..., None]
         middle = light * (1 - light)  # keeps pure black and white untinted
         rgb = rgb + middle * ((1 - light) * self.shadow_tint + light * self.highlight_tint)
 
@@ -125,7 +125,7 @@ def parse_preset(xml: bytes) -> PresetLook:
 
     def tint(region):
         rgb = colorsys.hsv_to_rgb(number(f"ColorGrade{region}Hue") / 360, 1, 1)
-        colour = np.array(rgb) - float(_LUMA[0] @ np.array(rgb))
+        colour = np.array(rgb) - float(LUMA[0] @ np.array(rgb))
         # x 4 because the light * (1 - light) weight peaks at a quarter.
         return (colour * number(f"ColorGrade{region}Sat") / 100 * _TINT * 4).astype(np.float32)
 

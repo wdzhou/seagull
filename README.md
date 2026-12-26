@@ -23,6 +23,12 @@ First-time setup (Python 3.11 or later):
   Double-click the photo to switch between the two; drag to move around.
 - "Show focus point" (F) marks where the camera focused. With it on, 100% goes straight there.
   Manual focus, and the A7 II's wide and zone modes, record no point.
+- Highlights and Shadows brighten or darken only the bright or dark regions and keep local
+  contrast. Areas the sensor recorded as pure white hold no detail and only turn grey.
+- Split GND darkens one side of a line by up to 5 stops. Drag the line on the photo to move
+  it and the orange handle to turn it; the dashed lines show the transition.
+- "Show highlights and shadows" (J) tints bright areas red and dark areas blue in the
+  edited photo. Solid colour means clipped. It never appears in exports.
 - Look applies a film look such as Fuji Velvia 50, with adjustable strength.
 - The original is never changed. Edits save automatically to `<photo>.seagull.json` beside it.
 
@@ -35,7 +41,7 @@ Export many photos with their saved edits:
 `seagull/core` is the image engine and never imports Qt; `seagull/ui` is the window. The
 window and the batch command run the same pipeline:
 
-    raw decode -> exposure -> rotate -> tone -> look -> sRGB -> file
+    raw decode -> exposure -> rotate -> GND -> highlights/shadows -> tone -> look -> sRGB -> file
 
 Pixels are float32 linear Rec.2020 until the tone step. To add a feature, write a step in
 `core/steps.py` and add it to `Edits` and `PIPELINE` in `core/edits.py`; saving, export and
@@ -54,4 +60,4 @@ see `core/looks.py`. Focus positions come from the maker notes: see `core/focus.
 
 ## Planned
 
-Split GND, and sharpening matched to a reference image.
+Sharpening matched to a reference image, and dodge and burn brushes.

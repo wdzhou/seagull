@@ -8,10 +8,10 @@ from seagull.core.edits import Edits
 from seagull.core.focus import FocusArea, _nikon, _sony, _turn
 from seagull.core.looks import _CURVE_STEPS, available_looks, load_look, smooth_curve
 from seagull.core.metadata import Metadata
-from seagull.core.output import export, to_srgb
+from seagull.core.output import develop, export, mark_tones, to_srgb
 from seagull.core.raw import Photo, RawError, load_raw
 from seagull.core.sidecar import SidecarError, load_edits, save_edits, sidecar_path
-from seagull.core.steps import Exposure, Look, Rotate, Tone
+from seagull.core.steps import Exposure, Gnd, HighlightsShadows, Look, Rotate, Tone
 
 
 def flat(value, height=40, width=60):
@@ -236,3 +236,62 @@ def test_look_strength():
     assert Look("Fuji Velvia 50", 0).apply(image) is image
     with pytest.raises(ValueError):
         Look("../evil")
+
+
+def test_gnd_darkens_one_side_by_its_strength():
+    out = Gnd(stops=2, softness=20).apply(flat(0.8, 200, 300))[..., 0]
+    assert np.allclose(out[:70], 0.2) and np.allclose(out[130:], 0.8)
+    assert out[100, 0] == pytest.approx(0.4, abs=0.02)  # half the stops on the line
+    assert (np.diff(out[:, 0]) >= 0).all()
+    right = Gnd(stops=2, angle=90, softness=0).apply(flat(0.8, 200, 300))[..., 0]
+    assert np.allclose(right[:, 151:], 0.2) and np.allclose(right[:, :149], 0.8)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_gnd_turns_with_the_photo(direction):
+    image, gnd = flat(0.5, 200, 300), Gnd(stops=3, x=0.3, y=0.4, angle=20)
+    turn = Rotate(quarter_turns=direction)
+    assert np.allclose(turn.apply(gnd.apply(image)), gnd.turned(direction).apply(turn.apply(image)), atol=1e-5)
+    assert Gnd(angle=190).angle == -170 and Gnd(angle=-180).angle == 180
+
+
+def test_highlights_and_shadows_change_only_their_region():
+    # Dark, middle and bright thirds: -8, -4 and -0.5 stops.
+    levels = np.repeat(np.float32([2**-8, 2**-4, 2**-0.5]), 200)
+    image = np.broadcast_to(levels[None, :, None], (300, 600, 3)).copy()
+    stops = lambda step: np.log2(step.apply(image) / image)[150, [100, 300, 500], 0]
+    assert stops(HighlightsShadows(highlights=-100)) == pytest.approx([0, 0, -1.5], abs=0.05)
+    assert stops(HighlightsShadows(shadows=100)) == pytest.approx([2, 0, 0], abs=0.05)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_highlights_and_shadows_never_swap_tones(sign):
+    ramp = np.exp2(np.linspace(-14, 0, 1200, dtype=np.float32))
+    image = np.broadcast_to(ramp[None, :, None], (300, 1200, 3)).copy()
+    out = HighlightsShadows(100 * sign, -100 * sign).apply(image)[150, :, 0]
+    assert (np.diff(out) > 0).all()
+
+
+def test_highlights_and_shadows_keep_fine_detail():
+    noise = np.random.default_rng(0).uniform(0.8, 1.25, (400, 600, 1)).astype(np.float32)
+    image = noise * 2**-8 * np.ones(3, np.float32)
+    out = HighlightsShadows(shadows=100).apply(image)
+    contrast = lambda a: np.log2(a).std()
+    assert contrast(out) == pytest.approx(contrast(image), rel=0.1)
+
+
+def test_preview_matches_full_size():
+    ys, xs = np.mgrid[0:1600, 0:2400].astype(np.float32)
+    big = np.dstack([np.exp2(-8 * (0.5 + 0.5 * np.sin(xs / 400) * np.cos(ys / 300)))] * 3)
+    small = cv2.resize(big, (1200, 800), interpolation=cv2.INTER_AREA)
+    edits = Edits().change("highlights_shadows", highlights=-80, shadows=80).change("gnd", stops=2)
+    full = cv2.resize(develop(big, edits, np.uint8), (1200, 800), interpolation=cv2.INTER_AREA)
+    assert np.abs(full.astype(int) - develop(small, edits, np.uint8)).max() <= 3
+
+
+def test_marks_show_highlights_shadows_and_clipping():
+    pixels = np.uint8([[[128, 128, 128], [230, 230, 230], [20, 20, 20], [255, 200, 90], [0, 0, 0]]])
+    grey, high, low, clipped, black = mark_tones(pixels)[0].astype(int)
+    assert grey.tolist() == [128, 128, 128]
+    assert high[0] > high[2] and low[2] > low[0]
+    assert clipped.tolist() == [255, 40, 40] and black.tolist() == [40, 90, 255]

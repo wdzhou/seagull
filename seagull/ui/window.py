@@ -1,5 +1,6 @@
 """The editor window. All image work happens in seagull.core, on worker threads."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -8,15 +9,15 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSettings, Qt, Q
 from PySide6.QtGui import QAction, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget,
+    QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ..core.edits import Edits
-from ..core.output import develop, export
+from ..core.output import develop, develop_marked, export
 from ..core.raw import RAW_EXTENSIONS, Photo, load_raw
 from ..core.looks import available_looks
 from ..core.sidecar import SidecarError, load_edits, save_edits
-from ..core.steps import Exposure, Look, Rotate
+from ..core.steps import Exposure, Gnd, Look, Rotate
 from .widgets import PhotoView, SliderRow
 
 PREVIEW_LONG_EDGE = 2400
@@ -55,8 +56,8 @@ def shrink(pixels, long_edge):
     return cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
 
 
-def render_preview(pixels, edits) -> QImage:
-    rgb = develop(pixels, edits, np.uint8)
+def render_preview(pixels, edits, marked=False) -> QImage:
+    rgb = develop_marked(pixels, edits) if marked else develop(pixels, edits, np.uint8)
     height, width = rgb.shape[:2]
     return QImage(rgb.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
 
@@ -106,6 +107,15 @@ class MainWindow(QMainWindow):
         self.look.addItem("None", Look.NONE)
         for name in available_looks():
             self.look.addItem(name, name)
+        self.highlights = SliderRow("Highlights", -100, 100, 1, "")
+        self.shadows = SliderRow("Shadows", -100, 100, 1, "")
+        self.gnd_stops = SliderRow("Split GND", 0, Gnd.MAX_STOPS, 0.05, " stops")
+        self.gnd_softness = SliderRow("GND softness", 0, 100, 1, " %", default=Gnd.softness)
+        self.gnd_angle = SliderRow("GND angle", -180, 180, 0.5, "°")
+        self.gnd_guides = QCheckBox("Show GND line (drag it on the photo)")
+        self.gnd_guides.setChecked(True)
+        self.marks_toggle = QCheckBox("Show highlights and shadows")
+        self.marks_note = QLabel("Red: highlights. Blue: shadows.\nSolid color: no detail left.")
         self.strength = SliderRow("Look strength", 0, 100, 1, " %", default=100)
         self.focus_toggle = QCheckBox("Show focus point")
         self.focus_note = QLabel("Not recorded for this photo")
@@ -127,6 +137,15 @@ class MainWindow(QMainWindow):
         self.tone.activated.connect(lambda _: self._change("tone", curve=self.tone.currentData()))
         self.look.activated.connect(lambda _: self._change("look", name=self.look.currentData()))
         self.strength.changed.connect(lambda v: self._change("look", strength=v))
+        self.highlights.changed.connect(lambda v: self._change("highlights_shadows", highlights=v))
+        self.shadows.changed.connect(lambda v: self._change("highlights_shadows", shadows=v))
+        self.gnd_stops.changed.connect(lambda v: self._change("gnd", stops=v))
+        self.gnd_softness.changed.connect(lambda v: self._change("gnd", softness=v))
+        self.gnd_angle.changed.connect(lambda v: self._change("gnd", angle=v))
+        self.view.filter_moved.connect(lambda x, y: self._change("gnd", x=x, y=y))
+        self.view.filter_turned.connect(lambda v: self._change("gnd", angle=round(v * 2) / 2))
+        self.gnd_guides.toggled.connect(lambda _: self._refresh_filter())
+        self.marks_toggle.toggled.connect(self._marks_changed)
         self.focus_toggle.toggled.connect(lambda _: self._refresh_focus())
         self.out_button.clicked.connect(self.view.zoom_out)
         self.in_button.clicked.connect(self.view.zoom_in)
@@ -159,28 +178,42 @@ class MainWindow(QMainWindow):
         view_box.addLayout(zoom_row)
         view_box.addWidget(self.focus_toggle)
         view_box.addWidget(self.focus_note)
+        view_box.addWidget(self.marks_toggle)
+        view_box.addWidget(self.marks_note)
 
         self.controls = QWidget()
         column = QVBoxLayout(self.controls)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(16)
+        column.setContentsMargins(0, 0, 12, 0)  # room for the scroll bar
+        column.setSpacing(14)
         column.addLayout(view_box)
         column.addWidget(self.exposure)
+        column.addWidget(self.highlights)
+        column.addWidget(self.shadows)
         column.addLayout(tone_row)
         column.addLayout(look_row)
         column.addWidget(self.strength)
+        column.addWidget(self.gnd_stops)
+        column.addWidget(self.gnd_softness)
+        column.addWidget(self.gnd_angle)
+        column.addWidget(self.gnd_guides)
         column.addWidget(self.straighten)
         column.addLayout(turns)
         column.addWidget(self.reset_button)
         column.addStretch()
-        column.addWidget(self.export_button)
+
+        scroll = QScrollArea()
+        scroll.setWidget(self.controls)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         panel = QWidget()
-        panel.setFixedWidth(280)
+        panel.setFixedWidth(300)
         side = QVBoxLayout(panel)
         side.setSpacing(16)
         side.addWidget(self.info)
-        side.addWidget(self.controls, 1)
+        side.addWidget(scroll, 1)
+        side.addWidget(self.export_button)
 
         root = QWidget()
         row = QHBoxLayout(root)
@@ -210,6 +243,7 @@ class MainWindow(QMainWindow):
             action(view_menu, "Fit", "Ctrl+0", self.view.fit),
             action(view_menu, "100%", "Ctrl+1", self._zoom_actual),
             action(view_menu, "Show Focus Point", "F", self.focus_toggle.toggle),
+            action(view_menu, "Show Highlights and Shadows", "J", self.marks_toggle.toggle),
             action(photo_menu, "Rotate Left", "Ctrl+[", lambda: self._turn(-1)),
             action(photo_menu, "Rotate Right", "Ctrl+]", lambda: self._turn(1)),
         ]
@@ -223,11 +257,32 @@ class MainWindow(QMainWindow):
             item.setEnabled(ready)
         self.exposure.set_value(self.edits.exposure.ev)
         self.straighten.set_value(self.edits.rotate.angle)
+        self.highlights.set_value(self.edits.highlights_shadows.highlights)
+        self.shadows.set_value(self.edits.highlights_shadows.shadows)
+        gnd = self.edits.gnd
+        self.gnd_stops.set_value(gnd.stops)
+        self.gnd_softness.set_value(gnd.softness)
+        self.gnd_angle.set_value(gnd.angle)
+        for control in (self.gnd_softness, self.gnd_angle, self.gnd_guides):
+            control.setEnabled(gnd.stops > 0)
+        self._refresh_filter()
+        self.marks_note.setVisible(self.marks_toggle.isChecked())
         self.tone.setCurrentIndex(self.tone.findData(self.edits.tone.curve))
         self.look.setCurrentIndex(self.look.findData(self.edits.look.name))
         self.strength.set_value(self.edits.look.strength)
         self.strength.setEnabled(self.edits.look.name != Look.NONE)
         self._refresh_focus()
+
+    # --- overlays ---------------------------------------------------------
+
+    def _refresh_filter(self):
+        shown = self.photo is not None and self.gnd_guides.isChecked() and self.edits.gnd.stops > 0
+        self.view.set_filter(self.edits.gnd if shown else None)
+
+    def _marks_changed(self, shown):
+        self.marks_note.setVisible(shown)
+        if self.photo is not None and not self._loading:
+            self._render()
 
     # --- zoom and focus point ---------------------------------------------
 
@@ -373,7 +428,10 @@ class MainWindow(QMainWindow):
     # --- editing ----------------------------------------------------------
 
     def _turn(self, direction):
-        self._change("rotate", quarter_turns=self.edits.rotate.quarter_turns + direction)
+        """Turn the photo by 90 degrees, taking the graduated filter along."""
+        turns = self.edits.rotate.quarter_turns + direction
+        edits = self.edits.change("rotate", quarter_turns=turns)
+        self._set_edits(replace(edits, gnd=edits.gnd.turned(direction)))
 
     def _change(self, key, **settings):
         self._set_edits(self.edits.change(key, **settings))
@@ -394,6 +452,7 @@ class MainWindow(QMainWindow):
             return
         self._rendering, self._stale = True, False
         load_id, pixels, edits = self._load_id, self._preview, self.edits
+        marked = self.marks_toggle.isChecked()
         height, width = self.photo.pixels.shape[:2]
         full_size = edits.rotate.output_size(width, height)
 
@@ -409,7 +468,7 @@ class MainWindow(QMainWindow):
                 self._render()
 
         self._run(
-            lambda: render_preview(pixels, edits),
+            lambda: render_preview(pixels, edits, marked),
             lambda image: finished(lambda: show(image)),
             lambda message: finished(lambda: self.view.set_message(message)),
         )
@@ -423,10 +482,12 @@ class MainWindow(QMainWindow):
             return
         self._detail_rendering = True
         load_id, pixels, edits = self._load_id, self.photo.pixels, self.edits
+        marked = self.marks_toggle.isChecked()
 
         def done(image):
             self._detail_rendering = False
-            if load_id == self._load_id and edits == self.edits and not self._rendering:
+            current = edits == self.edits and marked == self.marks_toggle.isChecked()
+            if load_id == self._load_id and current and not self._rendering:
                 self._detail_image = image
             self._show_best()  # asks again if this one came too late
 
@@ -434,7 +495,7 @@ class MainWindow(QMainWindow):
             self._detail_rendering = False
             self.statusBar().showMessage(f"Cannot show full detail: {message}")
 
-        self._run(lambda: render_preview(pixels, edits), done, failed)
+        self._run(lambda: render_preview(pixels, edits, marked), done, failed)
 
     def _save(self):
         try:
