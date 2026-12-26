@@ -59,6 +59,10 @@ see `core/looks.py`. Focus positions come from the maker notes: see `core/focus.
 
     .venv/bin/pytest
 
+## License
+
+MIT, see `LICENSE`. Work by others that is included here is listed in `THIRD_PARTY.md`.
+
 ## Planned
 
 Sharpening matched to a reference image, and dodge and burn brushes.

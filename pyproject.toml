@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "seagull"
 version = "0.1.0"
 description = "A desktop raw photo editor"
 requires-python = ">=3.11"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSES/*", "THIRD_PARTY.md", "seagull/looks/LICENSE"]
 dependencies = [
     "numpy>=2",
     "opencv-python-headless>=4.10",
