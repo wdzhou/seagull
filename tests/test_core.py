@@ -255,27 +255,42 @@ def test_gnd_turns_with_the_photo(direction):
     assert Gnd(angle=190).angle == -170 and Gnd(angle=-180).angle == 180
 
 
+def test_percentages_saved_by_version_1_become_ev(tmp_path):
+    photo = tmp_path / "a.NEF"
+    saved = '{"version": 1, "edits": {"highlights_shadows": {"highlights": -80, "shadows": 50}}}'
+    sidecar_path(photo).write_text(saved)
+    want = Edits().change("highlights_shadows", highlights=-1.2, shadows=1)
+    assert load_edits(photo) == want
+    save_edits(photo, want)
+    assert load_edits(photo) == want
+
+
 def test_highlights_and_shadows_change_only_their_region():
-    # Dark, middle and bright thirds: -8, -4 and -0.5 stops.
-    levels = np.repeat(np.float32([2**-8, 2**-4, 2**-0.5]), 200)
+    # Dark, middle and bright thirds: -8, -4 and 0 stops.
+    levels = np.repeat(np.float32([2**-8, 2**-4, 1]), 200)
     image = np.broadcast_to(levels[None, :, None], (300, 600, 3)).copy()
     stops = lambda step: np.log2(step.apply(image) / image)[150, [100, 300, 500], 0]
-    assert stops(HighlightsShadows(highlights=-100)) == pytest.approx([0, 0, -1.5], abs=0.05)
-    assert stops(HighlightsShadows(shadows=100)) == pytest.approx([2, 0, 0], abs=0.05)
+    assert stops(HighlightsShadows(highlights=-3)) == pytest.approx([0, 0, -3], abs=0.05)
+    assert stops(HighlightsShadows(shadows=2)) == pytest.approx([2, 0, 0], abs=0.05)
 
 
-@pytest.mark.parametrize("sign", [-1, 1])
-def test_highlights_and_shadows_never_swap_tones(sign):
+def test_highlights_and_shadows_stay_in_range():
+    assert HighlightsShadows(-9, -9) == HighlightsShadows(-3, -1)
+    assert HighlightsShadows(9, 9) == HighlightsShadows(0.5, 2)
+
+
+@pytest.mark.parametrize("settings", [(-3, 2), (-3, -1), (0.5, 2), (0.5, -1)])
+def test_highlights_and_shadows_never_swap_tones(settings):
     ramp = np.exp2(np.linspace(-14, 0, 1200, dtype=np.float32))
     image = np.broadcast_to(ramp[None, :, None], (300, 1200, 3)).copy()
-    out = HighlightsShadows(100 * sign, -100 * sign).apply(image)[150, :, 0]
+    out = HighlightsShadows(*settings).apply(image)[150, :, 0]
     assert (np.diff(out) > 0).all()
 
 
 def test_highlights_and_shadows_keep_fine_detail():
     noise = np.random.default_rng(0).uniform(0.8, 1.25, (400, 600, 1)).astype(np.float32)
     image = noise * 2**-8 * np.ones(3, np.float32)
-    out = HighlightsShadows(shadows=100).apply(image)
+    out = HighlightsShadows(shadows=2).apply(image)
     contrast = lambda a: np.log2(a).std()
     assert contrast(out) == pytest.approx(contrast(image), rel=0.1)
 
@@ -284,7 +299,7 @@ def test_preview_matches_full_size():
     ys, xs = np.mgrid[0:1600, 0:2400].astype(np.float32)
     big = np.dstack([np.exp2(-8 * (0.5 + 0.5 * np.sin(xs / 400) * np.cos(ys / 300)))] * 3)
     small = cv2.resize(big, (1200, 800), interpolation=cv2.INTER_AREA)
-    edits = Edits().change("highlights_shadows", highlights=-80, shadows=80).change("gnd", stops=2)
+    edits = Edits().change("highlights_shadows", highlights=-2.5, shadows=1.6).change("gnd", stops=2)
     full = cv2.resize(develop(big, edits, np.uint8), (1200, 800), interpolation=cv2.INTER_AREA)
     assert np.abs(full.astype(int) - develop(small, edits, np.uint8)).max() <= 3
 

@@ -24,7 +24,8 @@ First-time setup (Python 3.11 or later):
 - "Show focus point" (F) marks where the camera focused. With it on, 100% goes straight there.
   Manual focus, and the A7 II's wide and zone modes, record no point.
 - Highlights and Shadows brighten or darken only the bright or dark regions and keep local
-  contrast. Areas the sensor recorded as pure white hold no detail and only turn grey.
+  contrast. Both are in EV: Highlights from -3 to +0.5, Shadows from -1 to +2.
+  Areas the sensor recorded as pure white hold no detail and only turn grey.
 - Split GND darkens one side of a line by up to 5 stops. Drag the line on the photo to move
   it and the orange handle to turn it; the dashed lines show the transition.
 - "Show highlights and shadows" (J) tints bright areas red and dark areas blue in the

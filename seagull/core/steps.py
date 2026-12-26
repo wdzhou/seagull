@@ -161,7 +161,10 @@ class Gnd:
 
 @dataclass(frozen=True)
 class HighlightsShadows:
-    """Brighten or darken the bright and the dark regions separately, -100 to 100.
+    """Brighten or darken the bright and the dark regions separately, in EV.
+
+    The full amount applies at sensor white and in the deepest shadows, and fades to
+    nothing at the middle tones.
 
     Each pixel is adjusted by the brightness of its surroundings, not its own, so
     local contrast survives. The surroundings come from a guided filter, which stops
@@ -170,37 +173,44 @@ class HighlightsShadows:
 
     key: ClassVar[str] = "highlights_shadows"
     per_pixel: ClassVar[bool] = False
-    # Regions in stops below sensor white. The standard tone curve shows -4 as a mid
-    # grey. Slopes stay well under one stop per stop, so tones never swap order.
+    HIGHLIGHTS_RANGE: ClassVar[tuple] = (-3.0, 0.5)
+    SHADOWS_RANGE: ClassVar[tuple] = (-1.0, 2.0)
+    # Regions in stops relative to sensor white. The standard tone curve shows -4 as a
+    # mid grey. At the ends of the ranges the change stays under one stop per stop of
+    # brightness, so tones never swap order.
     MIDDLE: ClassVar[float] = -4.0
-    BRIGHT: ClassVar[float] = -0.5
+    BRIGHT: ClassVar[float] = 0.0
     DARK: ClassVar[float] = -8.0
-    HIGHLIGHT_STOPS: ClassVar[float] = 1.5
-    SHADOW_STOPS: ClassVar[float] = 2.0
     highlights: float = 0.0
     shadows: float = 0.0
 
     def __post_init__(self):
-        for name in ("highlights", "shadows"):
-            value = _number(getattr(self, name), -100, 100, name.capitalize())
+        for name, limits in (("highlights", self.HIGHLIGHTS_RANGE), ("shadows", self.SHADOWS_RANGE)):
+            value = _number(getattr(self, name), *limits, name.capitalize())
             object.__setattr__(self, name, value)
 
     def apply(self, image):
         if self.highlights == 0 and self.shadows == 0:
             return image
         around = surrounding_stops(image)
-        bright = _smoothstep((around - self.MIDDLE) / (self.BRIGHT - self.MIDDLE))
+        bright = _eased_ramp((around - self.MIDDLE) / (self.BRIGHT - self.MIDDLE))
         dark = _smoothstep((around - self.MIDDLE) / (self.DARK - self.MIDDLE))
-        change = (
-            bright * np.float32(self.highlights / 100 * self.HIGHLIGHT_STOPS)
-            + dark * np.float32(self.shadows / 100 * self.SHADOW_STOPS)
-        )
+        change = bright * np.float32(self.highlights) + dark * np.float32(self.shadows)
         return image * np.exp2(change)[..., None]
 
 
 def _smoothstep(t):
     t = np.clip(t, 0, 1)
     return t * t * (3 - 2 * t)
+
+
+def _eased_ramp(t, ease=0.15):
+    """A straight 0 to 1 ramp with rounded ends. Its steepest slope is 1 / (1 - ease),
+    against 1.5 for `_smoothstep`."""
+    t = np.clip(t, 0, 1)
+    start = np.minimum(t, ease)
+    end = np.maximum(t - (1 - ease), 0)
+    return (t - start + (start * start - end * end) / (2 * ease)) / (1 - ease)
 
 
 def _stops(image):

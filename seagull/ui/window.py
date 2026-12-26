@@ -17,7 +17,7 @@ from ..core.output import develop, develop_marked, export
 from ..core.raw import RAW_EXTENSIONS, Photo, load_raw
 from ..core.looks import available_looks
 from ..core.sidecar import SidecarError, load_edits, save_edits
-from ..core.steps import Exposure, Gnd, Look, Rotate
+from ..core.steps import Exposure, Gnd, HighlightsShadows, Look, Rotate
 from .widgets import PhotoView, SliderRow
 
 PREVIEW_LONG_EDGE = 2400
@@ -107,8 +107,8 @@ class MainWindow(QMainWindow):
         self.look.addItem("None", Look.NONE)
         for name in available_looks():
             self.look.addItem(name, name)
-        self.highlights = SliderRow("Highlights", -100, 100, 1, "")
-        self.shadows = SliderRow("Shadows", -100, 100, 1, "")
+        self.highlights = SliderRow("Highlights", *HighlightsShadows.HIGHLIGHTS_RANGE, 0.05, " EV")
+        self.shadows = SliderRow("Shadows", *HighlightsShadows.SHADOWS_RANGE, 0.05, " EV")
         self.gnd_stops = SliderRow("Split GND", 0, Gnd.MAX_STOPS, 0.05, " stops")
         self.gnd_softness = SliderRow("GND softness", 0, 100, 1, " %", default=Gnd.softness)
         self.gnd_angle = SliderRow("GND angle", -180, 180, 0.5, "°")
