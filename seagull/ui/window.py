@@ -1,0 +1,348 @@
+"""The editor window. All image work happens in seagull.core, on worker threads."""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QAction, QImage, QKeySequence
+from PySide6.QtWidgets import (
+    QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QVBoxLayout, QWidget,
+)
+
+from ..core.edits import Edits
+from ..core.output import export, to_srgb, to_uint
+from ..core.raw import RAW_EXTENSIONS, Photo, load_raw
+from ..core.sidecar import SidecarError, load_edits, save_edits
+from ..core.steps import Exposure, Rotate
+from .widgets import PhotoView, SliderRow
+
+PREVIEW_LONG_EDGE = 2400
+SAVE_DELAY_MS = 500
+
+
+class _Signals(QObject):
+    done = Signal(object)
+    failed = Signal(str)
+
+
+class _Job(QRunnable):
+    def __init__(self, work, on_done, on_failed):
+        super().__init__()
+        self._work = work
+        self.signals = _Signals()
+        self.signals.done.connect(on_done, Qt.ConnectionType.QueuedConnection)
+        self.signals.failed.connect(on_failed, Qt.ConnectionType.QueuedConnection)
+
+    def run(self):
+        try:
+            result = self._work()
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+        else:
+            self.signals.done.emit(result)
+
+
+def shrink(pixels, long_edge):
+    height, width = pixels.shape[:2]
+    scale = long_edge / max(height, width)
+    if scale >= 1:
+        return pixels
+    size = (round(width * scale), round(height * scale))
+    return cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
+
+
+def render_preview(pixels, edits) -> QImage:
+    rgb = np.ascontiguousarray(to_uint(to_srgb(edits.render(pixels)), np.uint8))
+    height, width = rgb.shape[:2]
+    return QImage(rgb.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.photo: Photo | None = None
+        self.edits = Edits()
+        self._preview = None
+        self._sidecar_ok = True
+        self._load_id = 0
+        self._loading = False
+        self._rendering = False
+        self._stale = False
+        self._exporting = False
+        self._jobs = set()
+        self._pool = QThreadPool(self)
+        self._save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self._save)
+
+        self.setWindowTitle("Seagull")
+        self.resize(1280, 820)
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._build_menu()
+        self.view.set_message("Open a raw photo (⌘O), or drop one here")
+        self._refresh_controls()
+
+    # --- layout -----------------------------------------------------------
+
+    def _build_ui(self):
+        self.view = PhotoView()
+        self.exposure = SliderRow("Exposure", Exposure.LIMIT, 0.05, " EV")
+        self.straighten = SliderRow("Straighten", Rotate.LIMIT, Rotate.STEP, "°")
+        self.left_button = QPushButton("⟲ 90°")
+        self.right_button = QPushButton("⟳ 90°")
+        self.tone = QComboBox()
+        self.tone.addItem("Standard", "standard")
+        self.tone.addItem("Linear (no curve)", "linear")
+        self.reset_button = QPushButton("Reset all")
+        self.export_button = QPushButton("Export…")
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+
+        self.exposure.changed.connect(lambda v: self._change("exposure", ev=v))
+        self.straighten.changed.connect(lambda v: self._change("rotate", angle=v))
+        self.straighten.active.connect(self.view.set_grid)
+        self.left_button.clicked.connect(lambda: self._turn(-1))
+        self.right_button.clicked.connect(lambda: self._turn(1))
+        self.tone.activated.connect(lambda _: self._change("tone", curve=self.tone.currentData()))
+        self.reset_button.clicked.connect(lambda: self._set_edits(Edits()))
+        self.export_button.clicked.connect(self.choose_export)
+
+        turns = QHBoxLayout()
+        turns.addWidget(self.left_button)
+        turns.addWidget(self.right_button)
+        tone_row = QHBoxLayout()
+        tone_row.addWidget(QLabel("Tone"))
+        tone_row.addWidget(self.tone, 1)
+
+        self.controls = QWidget()
+        column = QVBoxLayout(self.controls)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(16)
+        column.addWidget(self.exposure)
+        column.addLayout(tone_row)
+        column.addWidget(self.straighten)
+        column.addLayout(turns)
+        column.addWidget(self.reset_button)
+        column.addStretch()
+        column.addWidget(self.export_button)
+
+        panel = QWidget()
+        panel.setFixedWidth(280)
+        side = QVBoxLayout(panel)
+        side.setSpacing(16)
+        side.addWidget(self.info)
+        side.addWidget(self.controls, 1)
+
+        root = QWidget()
+        row = QHBoxLayout(root)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(self.view, 1)
+        row.addWidget(panel)
+        self.setCentralWidget(root)
+        self.statusBar()
+
+    def _build_menu(self):
+        def action(menu, text, shortcut, slot):
+            item = QAction(text, self)
+            item.setShortcut(QKeySequence(shortcut))
+            item.triggered.connect(lambda: slot())
+            menu.addAction(item)
+            return item
+
+        file_menu = self.menuBar().addMenu("File")
+        action(file_menu, "Open…", "Ctrl+O", self.choose_photo)  # Ctrl is ⌘ on macOS
+        self.export_action = action(file_menu, "Export…", "Ctrl+E", self.choose_export)
+        photo_menu = self.menuBar().addMenu("Photo")
+        self.photo_actions = [
+            action(photo_menu, "Rotate Left", "Ctrl+[", lambda: self._turn(-1)),
+            action(photo_menu, "Rotate Right", "Ctrl+]", lambda: self._turn(1)),
+        ]
+
+    def _refresh_controls(self):
+        ready = self.photo is not None and not self._loading
+        self.controls.setEnabled(ready)
+        self.export_button.setEnabled(ready and not self._exporting)
+        self.export_action.setEnabled(ready and not self._exporting)
+        for item in self.photo_actions:
+            item.setEnabled(ready)
+        self.exposure.set_value(self.edits.exposure.ev)
+        self.straighten.set_value(self.edits.rotate.angle)
+        self.tone.setCurrentIndex(self.tone.findData(self.edits.tone.curve))
+
+    # --- background work --------------------------------------------------
+
+    def _run(self, work, on_done, on_failed):
+        def finish(callback):
+            def slot(result):
+                self._jobs.discard(job)
+                callback(result)
+            return slot
+
+        job = _Job(work, finish(on_done), finish(on_failed))
+        job.setAutoDelete(False)
+        self._jobs.add(job)
+        self._pool.start(job)
+
+    # --- opening ----------------------------------------------------------
+
+    def choose_photo(self):
+        patterns = " ".join(f"*{e} *{e.upper()}" for e in RAW_EXTENSIONS)
+        folder = QSettings().value("open_folder", str(Path.home() / "Pictures"))
+        path, _ = QFileDialog.getOpenFileName(self, "Open Photo", folder, f"Raw photos ({patterns})")
+        if path:
+            self.open_photo(path)
+
+    def open_photo(self, path):
+        path = Path(path)
+        self._flush_save()
+        self._load_id += 1
+        load_id = self._load_id
+        self._loading = True
+        self._refresh_controls()
+        self.view.set_message(f"Opening {path.name}…")
+
+        def work():
+            photo = load_raw(path)
+            try:
+                edits, problem = load_edits(path), None
+            except SidecarError as exc:
+                edits, problem = Edits(), str(exc)
+            return photo, shrink(photo.pixels, PREVIEW_LONG_EDGE), edits, problem
+
+        def done(result):
+            if load_id != self._load_id:
+                return  # another photo was opened meanwhile
+            self._loading = False
+            self.photo, self._preview, self.edits, problem = result
+            self._sidecar_ok = problem is None
+            QSettings().setValue("open_folder", str(path.parent))
+            self.setWindowTitle(f"{path.name} — Seagull")
+            height, width = self.photo.pixels.shape[:2]
+            self.info.setText(f"{path.name}\n{self.photo.metadata.summary}\n{width} × {height}")
+            self._refresh_controls()
+            self._render()
+            if problem:
+                QMessageBox.warning(
+                    self, "Saved edits not used",
+                    f"{problem}\n\nThat file is left alone, so changes to this photo "
+                    "will not be saved. You can still export.",
+                )
+
+        def failed(message):
+            if load_id != self._load_id:
+                return
+            self._loading = False
+            self.photo = self._preview = None
+            self.edits = Edits()
+            self.setWindowTitle("Seagull")
+            self.info.clear()
+            self._refresh_controls()
+            self.view.set_message(message)
+
+        self._run(work, done, failed)
+
+    def dragEnterEvent(self, event):
+        if self._dropped_path(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if path := self._dropped_path(event):
+            self.open_photo(path)
+
+    @staticmethod
+    def _dropped_path(event):
+        for url in event.mimeData().urls():
+            if url.toLocalFile().lower().endswith(RAW_EXTENSIONS):
+                return url.toLocalFile()
+        return None
+
+    # --- editing ----------------------------------------------------------
+
+    def _turn(self, direction):
+        self._change("rotate", quarter_turns=self.edits.rotate.quarter_turns + direction)
+
+    def _change(self, key, **settings):
+        self._set_edits(self.edits.change(key, **settings))
+
+    def _set_edits(self, edits):
+        if self.photo is None or self._loading or edits == self.edits:
+            return
+        self.edits = edits
+        self._refresh_controls()
+        self._render()
+        if self._sidecar_ok:
+            self._save_timer.start()
+
+    def _render(self):
+        """Render the latest edits, skipping any that a drag has already passed."""
+        if self._rendering:
+            self._stale = True
+            return
+        self._rendering, self._stale = True, False
+        load_id, pixels, edits = self._load_id, self._preview, self.edits
+
+        def finished(show):
+            self._rendering = False
+            if load_id == self._load_id:
+                show()
+            if self._stale and self._preview is not None and not self._loading:
+                self._render()
+
+        self._run(
+            lambda: render_preview(pixels, edits),
+            lambda image: finished(lambda: self.view.set_image(image)),
+            lambda message: finished(lambda: self.view.set_message(message)),
+        )
+
+    def _save(self):
+        try:
+            save_edits(self.photo.path, self.edits)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Edits not saved: {exc}")
+
+    def _flush_save(self):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save()
+
+    # --- export -----------------------------------------------------------
+
+    def choose_export(self):
+        folder = QSettings().value("export_folder", str(self.photo.path.parent))
+        suggested = str(Path(folder) / f"{self.photo.path.stem}.jpg")
+        jpeg, tiff = "JPEG, 8-bit (*.jpg)", "TIFF, 16-bit (*.tif)"
+        path, chosen = QFileDialog.getSaveFileName(self, "Export", suggested, f"{jpeg};;{tiff}")
+        if not path:
+            return
+        path = Path(path)
+        if path.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+            path = path.with_name(path.name + (".tif" if chosen == tiff else ".jpg"))
+        QSettings().setValue("export_folder", str(path.parent))
+        self.export_to(path)
+
+    def export_to(self, path):
+        photo, edits = self.photo, self.edits
+        self._exporting = True
+        self._refresh_controls()
+        self.statusBar().showMessage(f"Exporting {Path(path).name}…")
+
+        def done(result):
+            self._exporting = False
+            self._refresh_controls()
+            self.statusBar().showMessage(f"Exported {result}", 10000)
+
+        def failed(message):
+            self._exporting = False
+            self._refresh_controls()
+            self.statusBar().clearMessage()
+            QMessageBox.critical(self, "Export failed", message)
+
+        self._run(lambda: export(photo, edits, path), done, failed)
+
+    def closeEvent(self, event):
+        self._flush_save()
+        self._pool.waitForDone()  # let a running export finish
+        super().closeEvent(event)

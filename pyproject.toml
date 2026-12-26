@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seagull"
+version = "0.1.0"
+description = "A desktop raw photo editor"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2",
+    "opencv-python-headless>=4.10",
+    "pillow>=11",
+    "PySide6-Essentials>=6.8",
+    "rawpy>=0.25",
+    "tifffile>=2025.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+seagull = "seagull.app:main"
+seagull-batch = "seagull.batch:main"
+
+[tool.setuptools.packages.find]
+include = ["seagull*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

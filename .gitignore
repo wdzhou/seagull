@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
+# Photos never belong in this repo
+*.NEF
+*.nef
+*.ARW
+*.arw
